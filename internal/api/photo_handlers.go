@@ -12,8 +12,6 @@ import (
 	"github.com/NeoRecasata/film-gallery/backend/internal/models"
 )
 
-const maxUploadSize = 100 << 20 // 100MB
-
 func (s *Server) ensureUniqueSlug(ctx context.Context, table, base string) (string, error) {
 	candidate := base
 	for i := 2; ; i++ {
@@ -89,16 +87,17 @@ func (s *Server) handleUpdatePhoto(w http.ResponseWriter, r *http.Request) {
 
 	args = append(args, photoID)
 	query := fmt.Sprintf(
-		"UPDATE photos SET %s WHERE id = $%d RETURNING id, title, description, slug, film_stock, camera, lens, location, taken_at, roll_id, hidden, featured, width, height, file_size, blur_hash, sort_order, created_at, updated_at",
+		"UPDATE photos SET %s WHERE id = $%d RETURNING id, title, description, slug, film_stock, camera, lens, location, taken_at, roll_id, hidden, featured, width, height, file_size, blur_hash, sort_order, created_at, updated_at, variants",
 		strings.Join(setClauses, ", "), argIdx,
 	)
 
 	var photo models.Photo
+	var variants models.PhotoVariants
 	err := s.DB.QueryRow(query, args...).Scan(
 		&photo.ID, &photo.Title, &photo.Description, &photo.Slug,
 		&photo.FilmStock, &photo.Camera, &photo.Lens, &photo.Location, &photo.TakenAt,
 		&photo.RollID, &photo.Hidden, &photo.Featured, &photo.Width, &photo.Height,
-		&photo.FileSize, &photo.BlurHash, &photo.SortOrder, &photo.CreatedAt, &photo.UpdatedAt,
+		&photo.FileSize, &photo.BlurHash, &photo.SortOrder, &photo.CreatedAt, &photo.UpdatedAt, &variants,
 	)
 	if err != nil {
 		Error(w, http.StatusNotFound, "photo not found")
@@ -106,56 +105,7 @@ func (s *Server) handleUpdatePhoto(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Populate URLs
-	photo.URLs = s.getPhotoURLs(r.Context(), photo.ID)
+	photo.URLs = variantURLs(adminMedia, photo.ID, variants)
 
 	JSON(w, http.StatusOK, photo)
-}
-
-func (s *Server) handleDeletePhoto(w http.ResponseWriter, r *http.Request) {
-	photoID := chi.URLParam(r, "id")
-
-	// Get storage keys before deleting from DB
-	var originalKey string
-	var variantsJSON []byte
-	err := s.DB.QueryRow(
-		"SELECT original_key, variants FROM photos WHERE id = $1", photoID,
-	).Scan(&originalKey, &variantsJSON)
-	if err != nil {
-		Error(w, http.StatusNotFound, "photo not found")
-		return
-	}
-
-	// Delete from DB (cascades to collection_photos)
-	_, err = s.DB.Exec("DELETE FROM photos WHERE id = $1", photoID)
-	if err != nil {
-		Error(w, http.StatusInternalServerError, "failed to delete photo")
-		return
-	}
-
-	// Delete files from storage (best effort)
-	ctx := r.Context()
-	s.Storage.Delete(ctx, originalKey)
-	var variants models.PhotoVariants
-	json.Unmarshal(variantsJSON, &variants)
-	for _, key := range variants {
-		s.Storage.Delete(ctx, key)
-	}
-
-	JSON(w, http.StatusOK, map[string]string{"status": "deleted"})
-}
-
-// getPhotoURLs loads variant keys from DB and resolves storage URLs.
-func (s *Server) getPhotoURLs(ctx context.Context, photoID string) map[string]string {
-	var variantsJSON []byte
-	s.DB.QueryRow("SELECT variants FROM photos WHERE id = $1", photoID).Scan(&variantsJSON)
-
-	var variants models.PhotoVariants
-	json.Unmarshal(variantsJSON, &variants)
-
-	urls := make(map[string]string)
-	for name, key := range variants {
-		url, _ := s.Storage.URL(ctx, key)
-		urls[name] = url
-	}
-	return urls
 }

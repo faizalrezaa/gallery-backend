@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/term"
@@ -25,21 +27,27 @@ func main() {
 	var command, email string
 	if len(os.Args) > 1 {
 		command = os.Args[1]
-		if command != "bootstrap-admin" && command != "reset-password" {
-			log.Fatal("Expected bootstrap-admin or reset-password")
-		}
-		if len(os.Args) != 3 || !strings.HasPrefix(os.Args[2], "--email=") {
-			log.Fatalf("Usage: server %s --email=user@example.com", command)
-		}
-		email = strings.TrimSpace(strings.TrimPrefix(os.Args[2], "--email="))
-		if email == "" {
-			log.Fatal("Email is required")
-		}
-		if command == "bootstrap-admin" {
-			address, err := mail.ParseAddress(email)
-			if err != nil || address.Address != email {
-				log.Fatal("Invalid email address")
+		switch command {
+		case "cleanup-storage":
+			if len(os.Args) != 2 {
+				log.Fatal("Usage: server cleanup-storage")
 			}
+		case "bootstrap-admin", "reset-password":
+			if len(os.Args) != 3 || !strings.HasPrefix(os.Args[2], "--email=") {
+				log.Fatalf("Usage: server %s --email=user@example.com", command)
+			}
+			email = strings.TrimSpace(strings.TrimPrefix(os.Args[2], "--email="))
+			if email == "" {
+				log.Fatal("Email is required")
+			}
+			if command == "bootstrap-admin" {
+				address, err := mail.ParseAddress(email)
+				if err != nil || address.Address != email {
+					log.Fatal("Invalid email address")
+				}
+			}
+		default:
+			log.Fatal("Expected bootstrap-admin, reset-password or cleanup-storage")
 		}
 	}
 
@@ -60,7 +68,7 @@ func main() {
 		}
 	}
 
-	if command != "" {
+	if command == "bootstrap-admin" || command == "reset-password" {
 		adminPassword(database, email, command == "bootstrap-admin")
 		return
 	}
@@ -70,8 +78,17 @@ func main() {
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
 
+	if command == "cleanup-storage" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := storage.Cleanup(ctx, database, store, 100); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Storage cleanup batch complete.")
+		return
+	}
 	jwtSvc := auth.NewJWTService(cfg.JWTSecret)
-	processor := media.NewProcessor(cfg.ImageThumbWidth, cfg.ImageMediumWidth, cfg.ImageFullWidth)
+	processor := media.NewProcessor(cfg)
 
 	srv := &api.Server{
 		DB:        database,

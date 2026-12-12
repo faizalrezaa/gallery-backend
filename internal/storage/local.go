@@ -2,56 +2,66 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
 
+// os.Root confines development storage operations even through symlinks.
 type LocalStorage struct {
-	basePath string
+	root *os.Root
 }
 
 func NewLocalStorage(basePath string) (*LocalStorage, error) {
-	if err := os.MkdirAll(basePath, 0755); err != nil {
+	if err := os.MkdirAll(basePath, 0700); err != nil {
 		return nil, fmt.Errorf("creating storage directory: %w", err)
 	}
-	return &LocalStorage{basePath: basePath}, nil
+	root, err := os.OpenRoot(basePath)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalStorage{root: root}, nil
 }
 
 func (s *LocalStorage) Put(_ context.Context, key string, reader io.Reader) error {
-	fullPath := filepath.Join(s.basePath, key)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+	if err := s.root.MkdirAll(filepath.Dir(key), 0700); err != nil {
 		return fmt.Errorf("creating directories: %w", err)
 	}
-	f, err := os.Create(fullPath)
+	f, err := s.root.OpenFile(key, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("creating file: %w", err)
 	}
-	defer f.Close()
-	if _, err := io.Copy(f, reader); err != nil {
+	_, err = io.Copy(f, reader)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = s.root.Remove(key)
 		return fmt.Errorf("writing file: %w", err)
 	}
 	return nil
 }
 
 func (s *LocalStorage) Get(_ context.Context, key string) (io.ReadCloser, error) {
-	fullPath := filepath.Join(s.basePath, key)
-	f, err := os.Open(fullPath)
+	f, err := s.root.Open(key)
 	if err != nil {
-		return nil, fmt.Errorf("opening file: %w", err)
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fs.ErrNotExist
 	}
 	return f, nil
 }
 
 func (s *LocalStorage) Delete(_ context.Context, key string) error {
-	fullPath := filepath.Join(s.basePath, key)
-	if err := os.Remove(fullPath); err != nil {
-		return fmt.Errorf("deleting file: %w", err)
+	err := s.root.Remove(key)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	return nil
-}
-
-func (s *LocalStorage) URL(_ context.Context, key string) (string, error) {
-	return fmt.Sprintf("/media/%s", key), nil
+	return err
 }

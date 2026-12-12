@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"time"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -15,24 +15,23 @@ import (
 )
 
 type S3Storage struct {
-	client   *s3.Client
-	bucket   string
-	isPublic bool
-	endpoint string
-	presign  *s3.PresignClient
+	client *s3.Client
+	bucket string
 }
 
 func NewS3Storage(cfg *config.Config) (*S3Storage, error) {
-	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(),
-		awsconfig.WithRegion(cfg.StorageS3Region),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(
-				cfg.StorageS3AccessKey,
-				cfg.StorageS3SecretKey,
-				"",
-			),
-		),
-	)
+	if cfg.StorageS3Bucket == "" || cfg.StorageS3Region == "" {
+		return nil, fmt.Errorf("S3 bucket and region are required")
+	}
+	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(cfg.StorageS3Region)}
+	if cfg.StorageS3AccessKey != "" || cfg.StorageS3SecretKey != "" {
+		if cfg.StorageS3AccessKey == "" || cfg.StorageS3SecretKey == "" {
+			return nil, fmt.Errorf("both S3 credential fields must be set or both omitted")
+		}
+		opts = append(opts, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+			cfg.StorageS3AccessKey, cfg.StorageS3SecretKey, "")))
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("loading AWS config: %w", err)
 	}
@@ -45,19 +44,21 @@ func NewS3Storage(cfg *config.Config) (*S3Storage, error) {
 	})
 
 	return &S3Storage{
-		client:   client,
-		bucket:   cfg.StorageS3Bucket,
-		isPublic: cfg.StorageS3Public,
-		endpoint: cfg.StorageS3Endpoint,
-		presign:  s3.NewPresignClient(client),
+		client: client,
+		bucket: cfg.StorageS3Bucket,
 	}, nil
 }
 
 func (s *S3Storage) Put(ctx context.Context, key string, reader io.Reader) error {
+	contentType := "application/octet-stream"
+	if strings.HasSuffix(key, ".webp") {
+		contentType = "image/webp"
+	}
 	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-		Body:   reader,
+		Bucket:      aws.String(s.bucket),
+		Key:         aws.String(key),
+		Body:        reader,
+		ContentType: aws.String(contentType),
 	})
 	if err != nil {
 		return fmt.Errorf("uploading to S3: %w", err)
@@ -85,23 +86,4 @@ func (s *S3Storage) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("deleting from S3: %w", err)
 	}
 	return nil
-}
-
-func (s *S3Storage) URL(ctx context.Context, key string) (string, error) {
-	if s.isPublic {
-		if s.endpoint != "" {
-			return fmt.Sprintf("%s/%s/%s", s.endpoint, s.bucket, key), nil
-		}
-		return fmt.Sprintf("https://%s.s3.amazonaws.com/%s", s.bucket, key), nil
-	}
-
-	// Presigned URL with 1-hour expiry
-	presigned, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	}, s3.WithPresignExpires(1*time.Hour))
-	if err != nil {
-		return "", fmt.Errorf("generating presigned URL: %w", err)
-	}
-	return presigned.URL, nil
 }

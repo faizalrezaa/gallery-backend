@@ -67,7 +67,7 @@ graph TB
     Handlers --> DB
     Handlers --> Media
     Media --> Storage
-    Handlers -->|"photo URLs"| Storage
+    Handlers -->|"Authorized media reads"| Storage
 ```
 
 ### Data Model
@@ -92,6 +92,13 @@ erDiagram
         string bucket PK
         int attempts
         timestamptz expires_at
+    }
+
+    STORAGE_CLEANUP {
+        uuid photo_id PK
+        textArray object_keys
+        timestamptz retry_at
+        int attempts
     }
 
     ROLLS {
@@ -158,7 +165,9 @@ erDiagram
 
 ```mermaid
 flowchart LR
-    Upload["Multipart<br/>Upload"] --> Decode["Decode<br/>Image"]
+    Upload["Multipart upload"] --> Limits["Check byte and file limits"]
+    Limits --> Header["Validate JPEG or PNG header and pixel limits"]
+    Header --> Decode["Decode image"]
     Decode --> Orient["Auto-Orient<br/>(EXIF)"]
     Orient --> Resize["Generate Variants"]
 
@@ -166,7 +175,7 @@ flowchart LR
     Resize --> Medium["Medium<br/>1200px WebP"]
     Resize --> Full["Full<br/>2400px WebP"]
 
-    Orient --> Hash["Compute<br/>BlurHash"]
+    Thumb --> Hash["Compute<br/>BlurHash"]
 
     Thumb --> Store["Store via<br/>Storage Interface"]
     Medium --> Store
@@ -216,11 +225,13 @@ flowchart LR
     S -->|"GET /api/rolls/my-roll"| A["Go Backend"]
     A -->|"Query photos"| DB[(PostgreSQL)]
     DB -->|"Roll + photos"| A
-    A -->|"Resolve URLs"| St["Storage"]
-    St -->|"Signed URLs"| A
-    A -->|"JSON response"| S
+    A -->|"JSON with public variant URLs"| S
     S -->|"Rendered HTML"| B
-    B -.->|"Hydrate: further nav<br/>is client-side"| B
+    B -->|"GET /api/media/id/thumb"| A
+    A -->|"Check publication and visibility"| DB
+    A -->|"Read allowed variant"| St["Private storage"]
+    St -->|"WebP stream"| A
+    A -->|"WebP stream"| B
 ```
 
 ## Tech Stack
@@ -273,7 +284,7 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 
 ```bash
 (cd backend && go test ./...)
-(cd frontend && npm run check && node tests/auth.test.mjs)
+(cd frontend && npm run check && node tests/auth.test.mjs && node tests/media.test.mjs)
 
 # Use a disposable PostgreSQL database with schema creation and pgcrypto privileges.
 # The database integration tests skip when TEST_DATABASE_URL is unset.
@@ -289,6 +300,7 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 | GET | `/api/health` | Health check |
 | GET | `/api/photos` | List visible photos (cursor pagination) |
 | GET | `/api/photos/:slug` | Get photo with resolved metadata |
+| GET | `/api/media/:id/:variant` | Read a published, visible WebP variant |
 | GET | `/api/rolls` | List published rolls |
 | GET | `/api/rolls/:slug` | Get roll with visible photos |
 | GET | `/api/collections` | List collections |
@@ -317,6 +329,8 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 | POST | `/api/admin/rolls/:id/photos` | Upload photos to roll |
 | POST | `/api/admin/rolls/:id/photos/reorder` | Reorder photos |
 | GET | `/api/admin/photos` | List all photos |
+| GET | `/api/admin/media/:id/:variant` | Read any variant or download the original |
+| GET | `/api/admin/collections` | List collections with private covers and counts |
 | PATCH | `/api/admin/photos/:id` | Update photo |
 | DELETE | `/api/admin/photos/:id` | Delete photo |
 | POST | `/api/admin/collections` | Create collection |
@@ -337,6 +351,40 @@ All configuration via environment variables. See `backend/.env.example` for the 
 | `STORAGE_TYPE` | No | `local` | `local` or `s3` |
 | `STORAGE_LOCAL_PATH` | No | `./data/photos` | Local storage path |
 | `PORT` | No | `8080` | Backend port |
+
+### Media and storage
+
+For EC2 Auto Scaling, use the same private bucket and database on all instances. Set `STORAGE_TYPE=s3`, `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION`. Enable S3 Block Public Access and grant the instance role GetObject, PutObject and DeleteObject on the gallery's `photos/*` objects. Leave static credentials and the custom endpoint unset on EC2. The AWS SDK uses its default credential chain when both optional S3 credential fields are empty.
+
+Remove any old public bucket grants, static file aliases and reverse-proxy rules exposing `/media/`. The server no longer uses `STORAGE_S3_PUBLIC`. Local storage is for single-instance development. Keep it outside any web root. Route `/api/*` to the Go server and deploy the updated admin UI together with it.
+
+Public media URLs use a photo ID and one of `thumb`, `medium` or `full`. Every read checks the current photo and roll. Public covers additionally require membership in the roll or collection. Admin previews use authenticated requests and temporary browser object URLs. Private responses carry `Cache-Control: private, no-store`. Only the authenticated `original` endpoint serves original files, including existing TIFFs, as attachments.
+
+Public URL generation is separate from private access. A future CDN policy must restrict delivery to published variants and handle visibility changes. The current storage prefix contains originals and private variants too.
+
+| Upload setting | Default | Meaning |
+|---|---:|---|
+| `UPLOAD_MAX_REQUEST_MB` | 50 | MiB for the whole multipart request, including overhead |
+| `UPLOAD_MAX_FILE_MB` | 20 | MiB per file |
+| `UPLOAD_MAX_FILES` | 5 | Files per request |
+| `IMAGE_MAX_WIDTH` | 8000 | Pixels |
+| `IMAGE_MAX_HEIGHT` | 8000 | Pixels |
+| `IMAGE_MAX_PIXELS` | 24000000 | Total pixels per image |
+| `IMAGE_MAX_CONCURRENT` | 1 | Concurrent upload requests per backend process |
+
+Limits must be positive integers within the startup validation ranges. The file limit cannot exceed the request limit. Only JPEG and PNG uploads with matching extensions are accepted. Size and count violations reject the request with HTTP 413 before saving photos. Other file errors appear in the per-file `failed` list. Busy instances return HTTP 429 with `Retry-After`. Allow temporary disk space for one request per slot and memory for decoding, orientation and resizing. Files within a request are processed sequentially.
+
+### Storage recovery
+
+Migration `008_storage_cleanup` adds a durable cleanup table and a photo deletion trigger that also handles roll cascades. The uploader reserves keys before writing, then holds a row lock until the photo insert and reservation removal commit together. A crash leaves the reservation eligible for cleanup after ten minutes. Other instances skip locked rows. Failed deletes retry with exponential backoff from one to 64 minutes.
+
+Uploads and deletions process small batches of due jobs synchronously. On an idle system or after a large deletion, run the following command with the same database and storage configuration as the server. It processes up to 100 due photos in one invocation.
+
+```bash
+./server cleanup-storage
+```
+
+Check `SELECT count(*), min(retry_at) FROM storage_cleanup;` for outstanding work. Drain pending records before rolling back migration 008 or changing storage backends. Rollback drops the recovery records. Objects orphaned before the migration require separate inventory and review.
 
 ### Authentication on EC2
 

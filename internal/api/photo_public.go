@@ -79,18 +79,17 @@ func (s *Server) handleListPhotos(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	photos := []models.Photo{}
-	ctx := r.Context()
 
 	for rows.Next() {
 		var p models.Photo
-		var variantsJSON []byte
+		var variants models.PhotoVariants
 		var rollSlug, rollTitle string
 		var rollCamera, rollFilmStock, rollLens, rollLocation *string
 		var rollShotAt *time.Time
 		err := rows.Scan(
 			&p.ID, &p.Title, &p.Description, &p.Slug,
 			&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-			&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+			&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 			&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 			&rollSlug, &rollTitle,
 			&rollCamera, &rollFilmStock, &rollLens, &rollLocation, &rollShotAt,
@@ -120,13 +119,7 @@ func (s *Server) handleListPhotos(w http.ResponseWriter, r *http.Request) {
 		p.RollSlug = rollSlug
 		p.RollTitle = rollTitle
 
-		var variants models.PhotoVariants
-		variants.Scan(variantsJSON)
-		p.URLs = make(map[string]string)
-		for name, key := range variants {
-			url, _ := s.Storage.URL(ctx, key)
-			p.URLs[name] = url
-		}
+		p.URLs = variantURLs(publicMedia, p.ID, variants)
 
 		photos = append(photos, p)
 	}
@@ -147,7 +140,7 @@ func (s *Server) handleGetPhoto(w http.ResponseWriter, r *http.Request) {
 	photoSlug := chi.URLParam(r, "slug")
 
 	var p models.Photo
-	var variantsJSON []byte
+	var variants models.PhotoVariants
 	var rollSlug, rollTitle string
 	var rollCamera, rollFilmStock, rollLens, rollLocation *string
 	var rollShotAt *time.Time
@@ -164,7 +157,7 @@ func (s *Server) handleGetPhoto(w http.ResponseWriter, r *http.Request) {
 	).Scan(
 		&p.ID, &p.Title, &p.Description, &p.Slug,
 		&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-		&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+		&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 		&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 		&rollSlug, &rollTitle,
 		&rollCamera, &rollFilmStock, &rollLens, &rollLocation, &rollShotAt,
@@ -194,14 +187,7 @@ func (s *Server) handleGetPhoto(w http.ResponseWriter, r *http.Request) {
 	p.RollSlug = rollSlug
 	p.RollTitle = rollTitle
 
-	var variants models.PhotoVariants
-	variants.Scan(variantsJSON)
-	p.URLs = make(map[string]string)
-	ctx := r.Context()
-	for name, key := range variants {
-		url, _ := s.Storage.URL(ctx, key)
-		p.URLs[name] = url
-	}
+	p.URLs = variantURLs(publicMedia, p.ID, variants)
 
 	// Resolve prev/next photo slugs (global feed order: created_at DESC)
 	var prevSlug, nextSlug *string

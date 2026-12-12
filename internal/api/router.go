@@ -41,6 +41,7 @@ func NewRouter(s *Server) http.Handler {
 
 	// Public routes
 	r.Route("/api", func(r chi.Router) {
+		r.Get("/media/{id}/{variant}", s.handlePublicMedia)
 		r.Get("/health", s.handleHealth)
 		r.Get("/photos", s.handleListPhotos)
 		r.Get("/photos/{slug}", s.handleGetPhoto)
@@ -66,7 +67,14 @@ func NewRouter(s *Server) http.Handler {
 
 	// Admin routes (protected)
 	r.Route("/api/admin", func(r chi.Router) {
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "private, no-store")
+				next.ServeHTTP(w, r)
+			})
+		})
 		r.Use(auth.RequireAuth(s.JWT, s.DB))
+		r.Get("/media/{id}/{variant}", s.handleAdminMedia)
 
 		// Stats
 		r.Get("/stats", s.handleAdminStats)
@@ -82,10 +90,11 @@ func NewRouter(s *Server) http.Handler {
 		r.Get("/rolls/{id}", s.handleGetRoll)
 		r.Patch("/rolls/{id}", s.handleUpdateRoll)
 		r.Delete("/rolls/{id}", s.handleDeleteRoll)
-		r.Post("/rolls/{id}/photos", s.handleUploadRollPhotos)
+		r.With(s.limitUploads()).Post("/rolls/{id}/photos", s.handleUploadRollPhotos)
 		r.Post("/rolls/{id}/photos/reorder", s.handleReorderRollPhotos)
 
 		// Collections
+		r.Get("/collections", s.handleListCollections)
 		r.Post("/collections", s.handleCreateCollection)
 		r.Get("/collections/{id}", s.handleGetAdminCollection)
 		r.Patch("/collections/{id}", s.handleUpdateCollection)
@@ -96,15 +105,6 @@ func NewRouter(s *Server) http.Handler {
 		r.Get("/settings", s.handleGetSiteSettings)
 		r.Patch("/settings", s.handleUpdateSiteSettings)
 	})
-
-	// Local file server for /media/* when using local storage
-	if s.Config.StorageType == "local" {
-		localPath := s.Config.StorageLocalPath
-		fs := http.StripPrefix("/media/", http.FileServer(http.Dir(localPath)))
-		r.Get("/media/*", func(w http.ResponseWriter, r *http.Request) {
-			fs.ServeHTTP(w, r)
-		})
-	}
 
 	return r
 }
@@ -132,15 +132,14 @@ func (s *Server) handleAdminListPhotos(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	photos := []models.Photo{}
-	ctx := r.Context()
 
 	for rows.Next() {
 		var p models.Photo
-		var variantsJSON []byte
+		var variants models.PhotoVariants
 		err := rows.Scan(
 			&p.ID, &p.Title, &p.Description, &p.Slug,
 			&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-			&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+			&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 			&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 			&p.RollTitle,
 		)
@@ -149,13 +148,7 @@ func (s *Server) handleAdminListPhotos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var variants models.PhotoVariants
-		variants.Scan(variantsJSON)
-		p.URLs = make(map[string]string)
-		for name, key := range variants {
-			url, _ := s.Storage.URL(ctx, key)
-			p.URLs[name] = url
-		}
+		p.URLs = variantURLs(adminMedia, p.ID, variants)
 
 		photos = append(photos, p)
 	}

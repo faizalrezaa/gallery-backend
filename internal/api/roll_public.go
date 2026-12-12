@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"log"
 	"net/http"
 
@@ -13,15 +12,14 @@ import (
 func (s *Server) handleListPublicRolls(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.Query(`
 		SELECT r.id, r.title, r.slug, r.description, r.camera, r.film_stock, r.lens,
-			r.location, r.shot_at, r.published, r.cover_photo_id, r.sort_order,
+			r.location, r.shot_at, r.published, cp.id, r.sort_order,
 			r.created_at, r.updated_at,
-			COUNT(p.id) FILTER (WHERE p.hidden = false) AS photo_count,
-			cp.variants AS cover_variants
+			COUNT(p.id) FILTER (WHERE p.hidden = false) AS photo_count
 		FROM rolls r
 		LEFT JOIN photos p ON p.roll_id = r.id
-		LEFT JOIN photos cp ON cp.id = r.cover_photo_id
+		LEFT JOIN photos cp ON cp.id = r.cover_photo_id AND cp.roll_id=r.id AND NOT cp.hidden
 		WHERE r.published = true
-		GROUP BY r.id, cp.variants
+		GROUP BY r.id, cp.id
 		ORDER BY r.sort_order ASC, r.created_at DESC`)
 	if err != nil {
 		Error(w, http.StatusInternalServerError, "database error")
@@ -30,34 +28,22 @@ func (s *Server) handleListPublicRolls(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	rolls := []models.Roll{}
-	ctx := r.Context()
 
 	for rows.Next() {
 		var roll models.Roll
-		var coverVariantsJSON []byte
 		err := rows.Scan(
 			&roll.ID, &roll.Title, &roll.Slug, &roll.Description,
 			&roll.Camera, &roll.FilmStock, &roll.Lens, &roll.Location, &roll.ShotAt,
 			&roll.Published, &roll.CoverPhotoID, &roll.SortOrder,
 			&roll.CreatedAt, &roll.UpdatedAt,
 			&roll.PhotoCount,
-			&coverVariantsJSON,
 		)
 		if err != nil {
 			Error(w, http.StatusInternalServerError, "failed to scan roll")
 			return
 		}
 
-		if coverVariantsJSON != nil {
-			var variants models.PhotoVariants
-			json.Unmarshal(coverVariantsJSON, &variants)
-			if thumbKey, ok := variants["thumb"]; ok {
-				if url, err := s.Storage.URL(ctx, thumbKey); err == nil && url != "" {
-					roll.CoverURL = &url
-				}
-			}
-		}
-
+		roll.CoverURL = coverURL(publicMedia, roll.CoverPhotoID)
 		rolls = append(rolls, roll)
 	}
 
@@ -70,7 +56,8 @@ func (s *Server) handleGetPublicRoll(w http.ResponseWriter, r *http.Request) {
 	var roll models.Roll
 	err := s.DB.QueryRow(`
 		SELECT id, title, slug, description, camera, film_stock, lens, location, shot_at,
-			published, cover_photo_id, sort_order, created_at, updated_at
+			published, (SELECT cp.id FROM photos cp WHERE cp.id=rolls.cover_photo_id
+				AND cp.roll_id=rolls.id AND NOT cp.hidden), sort_order, created_at, updated_at
 		FROM rolls WHERE slug = $1 AND published = true`, rollSlug,
 	).Scan(
 		&roll.ID, &roll.Title, &roll.Slug, &roll.Description,
@@ -95,16 +82,15 @@ func (s *Server) handleGetPublicRoll(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	ctx := r.Context()
 	roll.Photos = []models.Photo{}
 
 	for rows.Next() {
 		var p models.Photo
-		var variantsJSON []byte
+		var variants models.PhotoVariants
 		err := rows.Scan(
 			&p.ID, &p.Title, &p.Description, &p.Slug,
 			&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-			&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+			&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 			&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 		)
 		if err != nil {
@@ -129,13 +115,7 @@ func (s *Server) handleGetPublicRoll(w http.ResponseWriter, r *http.Request) {
 			p.TakenAt = roll.ShotAt
 		}
 
-		var variants models.PhotoVariants
-		variants.Scan(variantsJSON)
-		p.URLs = make(map[string]string)
-		for name, key := range variants {
-			url, _ := s.Storage.URL(ctx, key)
-			p.URLs[name] = url
-		}
+		p.URLs = variantURLs(publicMedia, p.ID, variants)
 
 		p.RollSlug = roll.Slug
 		p.RollTitle = roll.Title

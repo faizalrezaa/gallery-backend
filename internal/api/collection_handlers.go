@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -45,16 +46,15 @@ func (s *Server) handleGetAdminCollection(w http.ResponseWriter, r *http.Request
 	}
 	defer rows.Close()
 
-	ctx := r.Context()
 	c.Photos = []models.Photo{}
 
 	for rows.Next() {
 		var p models.Photo
-		var variantsJSON []byte
+		var variants models.PhotoVariants
 		err := rows.Scan(
 			&p.ID, &p.Title, &p.Description, &p.Slug,
 			&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-			&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+			&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 			&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 			&p.RollTitle,
 		)
@@ -62,13 +62,7 @@ func (s *Server) handleGetAdminCollection(w http.ResponseWriter, r *http.Request
 			continue
 		}
 
-		var variants models.PhotoVariants
-		variants.Scan(variantsJSON)
-		p.URLs = make(map[string]string)
-		for name, key := range variants {
-			url, _ := s.Storage.URL(ctx, key)
-			p.URLs[name] = url
-		}
+		p.URLs = variantURLs(adminMedia, p.ID, variants)
 		c.Photos = append(c.Photos, p)
 	}
 
@@ -141,7 +135,19 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		args = append(args, val)
 		argIdx++
 	}
+	coverCheck := ""
 	if val, ok := req["cover_photo"]; ok {
+		if val != nil {
+			if id, ok := val.(string); !ok || !photoUUID.MatchString(id) {
+				Error(w, 400, "invalid cover photo")
+				return
+			}
+			coverCheck = fmt.Sprintf(` AND EXISTS (
+				SELECT 1 FROM collection_photos cp
+				JOIN photos p ON p.id=cp.photo_id JOIN rolls r ON r.id=p.roll_id
+				WHERE cp.collection_id=collections.id AND p.id=$%d AND NOT p.hidden AND r.published
+			)`, argIdx)
+		}
 		setClauses = append(setClauses, fmt.Sprintf("cover_photo = $%d", argIdx))
 		args = append(args, val)
 		argIdx++
@@ -154,9 +160,9 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 
 	args = append(args, collID)
 	query := fmt.Sprintf(
-		`UPDATE collections SET %s WHERE id = $%d
+		`UPDATE collections SET %s WHERE id = $%d%s
 		RETURNING id, title, slug, description, cover_photo, sort_order, created_at, updated_at`,
-		strings.Join(setClauses, ", "), argIdx,
+		strings.Join(setClauses, ", "), argIdx, coverCheck,
 	)
 
 	var coll models.Collection
@@ -165,6 +171,10 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 		&coll.CoverPhoto, &coll.SortOrder, &coll.CreatedAt, &coll.UpdatedAt,
 	)
 	if err != nil {
+		if err == sql.ErrNoRows && coverCheck != "" {
+			Error(w, 400, "cover must be a visible photo in this collection")
+			return
+		}
 		Error(w, http.StatusNotFound, "collection not found")
 		return
 	}
@@ -218,7 +228,10 @@ func (s *Server) handleSetCollectionPhotos(w http.ResponseWriter, r *http.Reques
 	defer tx.Rollback()
 
 	// Clear existing
-	tx.Exec("DELETE FROM collection_photos WHERE collection_id = $1", collID)
+	if _, err := tx.Exec("DELETE FROM collection_photos WHERE collection_id = $1", collID); err != nil {
+		Error(w, 500, "failed to update collection photos")
+		return
+	}
 
 	// Insert new
 	for _, p := range req.Photos {
@@ -232,6 +245,11 @@ func (s *Server) handleSetCollectionPhotos(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	if _, err := tx.Exec(`UPDATE collections SET cover_photo=NULL WHERE id=$1 AND cover_photo IS NOT NULL
+		AND NOT EXISTS (SELECT 1 FROM collection_photos WHERE collection_id=$1 AND photo_id=collections.cover_photo)`, collID); err != nil {
+		Error(w, 500, "failed to update collection cover")
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		Error(w, http.StatusInternalServerError, "failed to update collection photos")
 		return

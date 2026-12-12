@@ -30,3 +30,26 @@ func TestAuthConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestImageLimits(t *testing.T) {
+	var c Config
+	if err := c.loadImageLimits(); err != nil {
+		t.Fatal(err)
+	}
+	if c.UploadMaxRequestMB != 50 || c.UploadMaxFileMB != 20 || c.UploadMaxFiles != 5 || c.ImageMaxWidth != 8000 ||
+		c.ImageMaxHeight != 8000 || c.ImageMaxPixels != 24000000 || c.ImageMaxConcurrent != 1 {
+		t.Fatal("incorrect defaults")
+	}
+	for key, value := range map[string]string{"UPLOAD_MAX_REQUEST_MB": "19", "UPLOAD_MAX_FILE_MB": "51", "UPLOAD_MAX_FILES": "0", "IMAGE_MAX_WIDTH": "-1", "IMAGE_MAX_HEIGHT": "8000px", "IMAGE_MAX_PIXELS": "9999999999999999999999", "IMAGE_MAX_CONCURRENT": "0", "IMAGE_FULL_WIDTH": "0"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			if c.loadImageLimits() == nil {
+				t.Fatal("accepted invalid limit")
+			}
+		})
+	}
+	t.Setenv("IMAGE_MAX_CONCURRENT", "2")
+	if err := c.loadImageLimits(); err != nil || c.ImageMaxConcurrent != 2 {
+		t.Fatal("valid override rejected")
+	}
+}

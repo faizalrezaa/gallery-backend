@@ -6,19 +6,28 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/NeoRecasata/film-gallery/backend/internal/auth"
 	"github.com/NeoRecasata/film-gallery/backend/internal/models"
 )
 
 func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
+	admin := auth.GetUser(r) != nil
+	base := publicMedia
+	if admin {
+		base = adminMedia
+	}
 	rows, err := s.DB.Query(`
-		SELECT c.id, c.title, c.slug, c.description, c.cover_photo, c.sort_order,
+		SELECT c.id, c.title, c.slug, c.description,
+			(SELECT p.id FROM collection_photos cp JOIN photos p ON p.id=cp.photo_id
+			 JOIN rolls r ON r.id=p.roll_id WHERE cp.collection_id=c.id AND p.id=c.cover_photo
+			 AND ($1 OR (r.published AND NOT p.hidden))), c.sort_order,
 			c.created_at, c.updated_at,
 			(SELECT COUNT(*) FROM collection_photos cp2
 			 JOIN photos p2 ON p2.id = cp2.photo_id
 			 JOIN rolls r2 ON r2.id = p2.roll_id
-			 WHERE cp2.collection_id = c.id AND r2.published = true AND p2.hidden = false) AS photo_count
+			 WHERE cp2.collection_id = c.id AND ($1 OR (r2.published AND NOT p2.hidden))) AS photo_count
 		FROM collections c
-		ORDER BY c.sort_order ASC, c.created_at DESC`)
+		ORDER BY c.sort_order ASC, c.created_at DESC`, admin)
 	if err != nil {
 		Error(w, http.StatusInternalServerError, "database error")
 		return
@@ -26,7 +35,6 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	collections := []models.Collection{}
-	ctx := r.Context()
 
 	for rows.Next() {
 		var c models.Collection
@@ -39,14 +47,7 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Resolve cover photo URL
-		if c.CoverPhoto != nil {
-			urls := s.getPhotoURLs(ctx, *c.CoverPhoto)
-			if thumb, ok := urls["thumb"]; ok {
-				c.CoverURL = &thumb
-			}
-		}
-
+		c.CoverURL = coverURL(base, c.CoverPhoto)
 		collections = append(collections, c)
 	}
 
@@ -58,8 +59,11 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 
 	var c models.Collection
 	err := s.DB.QueryRow(`
-		SELECT id, title, slug, description, cover_photo, sort_order, created_at, updated_at
-		FROM collections WHERE slug = $1`, collSlug,
+		SELECT id, title, slug, description,
+			(SELECT p.id FROM collection_photos cp JOIN photos p ON p.id=cp.photo_id
+			 JOIN rolls r ON r.id=p.roll_id WHERE cp.collection_id=c.id AND p.id=c.cover_photo
+			 AND r.published AND NOT p.hidden), sort_order, created_at, updated_at
+		FROM collections c WHERE slug = $1`, collSlug,
 	).Scan(
 		&c.ID, &c.Title, &c.Slug, &c.Description, &c.CoverPhoto,
 		&c.SortOrder, &c.CreatedAt, &c.UpdatedAt,
@@ -88,18 +92,17 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	ctx := r.Context()
 	c.Photos = []models.Photo{}
 
 	for rows.Next() {
 		var p models.Photo
-		var variantsJSON []byte
+		var variants models.PhotoVariants
 		var rollCamera, rollFilmStock, rollLens, rollLocation, rollSlug, rollTitle *string
 		var rollShotAt *time.Time
 		err := rows.Scan(
 			&p.ID, &p.Title, &p.Description, &p.Slug,
 			&p.FilmStock, &p.Camera, &p.Lens, &p.Location, &p.TakenAt,
-			&p.RollID, &p.Hidden, &p.Featured, &variantsJSON, &p.Width, &p.Height,
+			&p.RollID, &p.Hidden, &p.Featured, &variants, &p.Width, &p.Height,
 			&p.FileSize, &p.BlurHash, &p.SortOrder, &p.CreatedAt, &p.UpdatedAt,
 			&rollCamera, &rollFilmStock, &rollLens, &rollLocation, &rollShotAt,
 			&rollSlug, &rollTitle,
@@ -108,21 +111,29 @@ func (s *Server) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// Resolve metadata: photo-level overrides roll-level
-		if p.Camera == nil { p.Camera = rollCamera }
-		if p.FilmStock == nil { p.FilmStock = rollFilmStock }
-		if p.Lens == nil { p.Lens = rollLens }
-		if p.Location == nil { p.Location = rollLocation }
-		if p.TakenAt == nil { p.TakenAt = rollShotAt }
-		if rollSlug != nil { p.RollSlug = *rollSlug }
-		if rollTitle != nil { p.RollTitle = *rollTitle }
-
-		var variants models.PhotoVariants
-		variants.Scan(variantsJSON)
-		p.URLs = make(map[string]string)
-		for name, key := range variants {
-			url, _ := s.Storage.URL(ctx, key)
-			p.URLs[name] = url
+		if p.Camera == nil {
+			p.Camera = rollCamera
 		}
+		if p.FilmStock == nil {
+			p.FilmStock = rollFilmStock
+		}
+		if p.Lens == nil {
+			p.Lens = rollLens
+		}
+		if p.Location == nil {
+			p.Location = rollLocation
+		}
+		if p.TakenAt == nil {
+			p.TakenAt = rollShotAt
+		}
+		if rollSlug != nil {
+			p.RollSlug = *rollSlug
+		}
+		if rollTitle != nil {
+			p.RollTitle = *rollTitle
+		}
+
+		p.URLs = variantURLs(publicMedia, p.ID, variants)
 		c.Photos = append(c.Photos, p)
 	}
 

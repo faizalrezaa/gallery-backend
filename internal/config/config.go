@@ -25,7 +25,14 @@ type Config struct {
 	StorageS3Region    string
 	StorageS3AccessKey string
 	StorageS3SecretKey string
-	StorageS3Public    bool
+
+	UploadMaxRequestMB int
+	UploadMaxFileMB    int
+	UploadMaxFiles     int
+	ImageMaxWidth      int
+	ImageMaxHeight     int
+	ImageMaxPixels     int
+	ImageMaxConcurrent int
 
 	ImageThumbWidth  int
 	ImageMediumWidth int
@@ -47,11 +54,8 @@ func Load() (*Config, error) {
 		StorageS3Region:    os.Getenv("STORAGE_S3_REGION"),
 		StorageS3AccessKey: os.Getenv("STORAGE_S3_ACCESS_KEY"),
 		StorageS3SecretKey: os.Getenv("STORAGE_S3_SECRET_KEY"),
-		StorageS3Public:    os.Getenv("STORAGE_S3_PUBLIC") == "true",
-		ImageThumbWidth:    getEnvInt("IMAGE_THUMB_WIDTH", 400),
-		ImageMediumWidth:   getEnvInt("IMAGE_MEDIUM_WIDTH", 1200),
-		ImageFullWidth:     getEnvInt("IMAGE_FULL_WIDTH", 2400),
-		MigrationsPath:     getEnvDefault("MIGRATIONS_PATH", "./migrations"),
+
+		MigrationsPath: getEnvDefault("MIGRATIONS_PATH", "./migrations"),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -80,6 +84,9 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if err := cfg.loadImageLimits(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -90,14 +97,35 @@ func getEnvDefault(key, fallback string) string {
 	return fallback
 }
 
-func getEnvInt(key string, fallback int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
+// Reject invalid limits instead of silently falling back or overflowing unit conversions.
+func (c *Config) loadImageLimits() error {
+	for _, setting := range []struct {
+		name          string
+		dst           *int
+		fallback, max int
+	}{
+		{"UPLOAD_MAX_REQUEST_MB", &c.UploadMaxRequestMB, 50, 1024},
+		{"UPLOAD_MAX_FILE_MB", &c.UploadMaxFileMB, 20, 1024},
+		{"UPLOAD_MAX_FILES", &c.UploadMaxFiles, 5, 100},
+		{"IMAGE_MAX_WIDTH", &c.ImageMaxWidth, 8000, 16383},
+		{"IMAGE_MAX_HEIGHT", &c.ImageMaxHeight, 8000, 16383},
+		{"IMAGE_MAX_PIXELS", &c.ImageMaxPixels, 24000000, 100000000},
+		{"IMAGE_MAX_CONCURRENT", &c.ImageMaxConcurrent, 1, 64},
+		{"IMAGE_THUMB_WIDTH", &c.ImageThumbWidth, 400, 16383},
+		{"IMAGE_MEDIUM_WIDTH", &c.ImageMediumWidth, 1200, 16383},
+		{"IMAGE_FULL_WIDTH", &c.ImageFullWidth, 2400, 16383},
+	} {
+		*setting.dst = setting.fallback
+		if raw, ok := os.LookupEnv(setting.name); ok {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > setting.max {
+				return fmt.Errorf("%s must be an integer between 1 and %d", setting.name, setting.max)
+			}
+			*setting.dst = n
+		}
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil {
-		return fallback
+	if c.UploadMaxFileMB > c.UploadMaxRequestMB {
+		return fmt.Errorf("UPLOAD_MAX_FILE_MB cannot exceed UPLOAD_MAX_REQUEST_MB")
 	}
-	return n
+	return nil
 }

@@ -2,9 +2,15 @@ package media
 
 import (
 	"bytes"
+	"encoding/binary"
+	"github.com/NeoRecasata/film-gallery/backend/internal/config"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
+	"image/png"
+	"io"
+	"strings"
 	"testing"
 )
 
@@ -20,61 +26,56 @@ func createTestJPEG(width, height int) []byte {
 	return buf.Bytes()
 }
 
-func TestProcessor_GenerateVariants(t *testing.T) {
-	p := NewProcessor(400, 1200, 2400)
-	src := createTestJPEG(3000, 2000)
-	variants, err := p.GenerateVariants(bytes.NewReader(src))
-	if err != nil {
-		t.Fatalf("GenerateVariants: %v", err)
-	}
-	if len(variants) != 3 {
-		t.Fatalf("expected 3 variants, got %d", len(variants))
-	}
-	if variants["thumb"].Width != 400 {
-		t.Errorf("thumb width = %d, want 400", variants["thumb"].Width)
-	}
-	if variants["medium"].Width != 1200 {
-		t.Errorf("medium width = %d, want 1200", variants["medium"].Width)
-	}
-	if variants["full"].Width != 2400 {
-		t.Errorf("full width = %d, want 2400", variants["full"].Width)
-	}
+func process(data []byte, name string) (*Processed, error) {
+	p := NewProcessor(&config.Config{UploadMaxFileMB: 20, ImageMaxWidth: 8000, ImageMaxHeight: 8000,
+		ImageMaxPixels: 24000000, ImageThumbWidth: 400, ImageMediumWidth: 1200, ImageFullWidth: 2400})
+	return p.Process(io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data))), name)
 }
 
-func TestProcessor_GenerateVariants_SmallImage(t *testing.T) {
-	p := NewProcessor(400, 1200, 2400)
-	src := createTestJPEG(300, 200)
-	variants, err := p.GenerateVariants(bytes.NewReader(src))
+func TestProcessJPEGAndPNG(t *testing.T) {
+	photo, err := process(createTestJPEG(3000, 2000), "scan.JPEG")
 	if err != nil {
-		t.Fatalf("GenerateVariants: %v", err)
+		t.Fatal(err)
 	}
-	for name, v := range variants {
-		if v.Width != 300 {
-			t.Errorf("variant %q width = %d, want 300 (no upscale)", name, v.Width)
+	if photo.Width != 3000 || photo.Height != 2000 || photo.BlurHash == "" || len(photo.Variants) != 3 {
+		t.Fatal("missing metadata or variants")
+	}
+	for name, w := range map[string]int{"thumb": 400, "medium": 1200, "full": 2400} {
+		v := photo.Variants[name]
+		if v.Width != w || !bytes.HasPrefix(v.Data, []byte("RIFF")) {
+			t.Errorf("invalid %s", name)
 		}
 	}
-}
-
-func TestProcessor_ExtractDimensions(t *testing.T) {
-	p := NewProcessor(400, 1200, 2400)
-	src := createTestJPEG(1920, 1080)
-	w, h, err := p.ExtractDimensions(bytes.NewReader(src))
-	if err != nil {
-		t.Fatalf("ExtractDimensions: %v", err)
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 32, 20))); err != nil {
+		t.Fatal(err)
 	}
-	if w != 1920 || h != 1080 {
-		t.Errorf("got %dx%d, want 1920x1080", w, h)
+	small, err := process(data.Bytes(), "scan.png")
+	if err != nil || small.Variants["thumb"].Width != 32 {
+		t.Fatalf("small image: %v", err)
 	}
 }
 
-func TestProcessor_GenerateBlurHash(t *testing.T) {
-	p := NewProcessor(400, 1200, 2400)
-	src := createTestJPEG(400, 300)
-	hash, err := p.GenerateBlurHash(bytes.NewReader(src))
-	if err != nil {
-		t.Fatalf("GenerateBlurHash: %v", err)
+func TestRejectedImages(t *testing.T) {
+	jpegData := createTestJPEG(32, 20)
+	for name, data := range map[string][]byte{"fake.png": jpegData, "bad.jpg": []byte("not a JPEG"), "bad.tif": jpegData, "truncated.jpeg": jpegData[:len(jpegData)-20], "huge.jpg": make([]byte, 20<<20+1)} {
+		if _, err := process(data, name); err == nil {
+			t.Errorf("accepted %s", name)
+		}
 	}
-	if len(hash) == 0 {
-		t.Error("blur hash is empty")
+	// Alter only the IHDR and CRC. A full decode would encounter damaged data.
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range [][2]uint32{{8001, 1}, {1, 8001}, {6000, 4001}, {0x7fffffff, 0x7fffffff}} {
+		data := buf.Bytes()
+		binary.BigEndian.PutUint32(data[16:20], size[0])
+		binary.BigEndian.PutUint32(data[20:24], size[1])
+		binary.BigEndian.PutUint32(data[29:33], crc32.ChecksumIEEE(data[12:29]))
+		_, err := process(data, "huge.png")
+		if err == nil || (!strings.Contains(err.Error(), "exceeds") && size[0] != 0x7fffffff) {
+			t.Errorf("size %v not rejected at header: %v", size, err)
+		}
 	}
 }

@@ -44,21 +44,12 @@ func TestLocalStorage_Delete(t *testing.T) {
 	if err := ls.Delete(ctx, key); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
+	if err := ls.Delete(ctx, key); err != nil {
+		t.Fatal("retry:", err)
+	}
 	_, err := ls.Get(ctx, key)
 	if err == nil {
 		t.Fatal("expected error after delete, got nil")
-	}
-}
-
-func TestLocalStorage_URL(t *testing.T) {
-	dir := t.TempDir()
-	ls, _ := NewLocalStorage(dir)
-	url, err := ls.URL(context.Background(), "photos/abc/thumb.webp")
-	if err != nil {
-		t.Fatalf("URL: %v", err)
-	}
-	if url != "/media/photos/abc/thumb.webp" {
-		t.Errorf("got %q, want %q", url, "/media/photos/abc/thumb.webp")
 	}
 }
 
@@ -81,5 +72,34 @@ func TestLocalStorage_GetNotFound(t *testing.T) {
 	_, err := ls.Get(context.Background(), "nonexistent/file.webp")
 	if err == nil {
 		t.Fatal("expected error for nonexistent file, got nil")
+	}
+}
+
+func TestLocalStorageConfinement(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewLocalStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "private"), []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"../private", filepath.Join(outside, "private"), "link/private"} {
+		if _, err := store.Get(t.Context(), key); err == nil {
+			t.Fatal("read outside root")
+		}
+		if err := store.Put(t.Context(), key+"2", strings.NewReader("x")); err == nil {
+			t.Fatal("write outside root")
+		}
+		if err := store.Delete(t.Context(), key); err == nil {
+			t.Fatal("deleted outside root")
+		}
+	}
+	if _, err := store.Get(t.Context(), "."); err == nil {
+		t.Fatal("opened directory")
 	}
 }
