@@ -1,7 +1,7 @@
 # Gallery backend
 
 The Go API, database migrations, administrator CLI, and private media delivery
-for Film Gallery. The SvelteKit client lives in gallery-frontend.
+for Film Gallery. The Next.js client lives in gallery-frontend.
 
 ## Local development
 
@@ -47,8 +47,11 @@ go test ./...
 
 For integration tests, point `TEST_DATABASE_URL` at a disposable local
 PostgreSQL database and run `go test -race -count=1 ./...`. The database role
-needs schema creation and pgcrypto privileges. Tests requiring PostgreSQL skip
-when that variable is unset.
+needs schema creation privileges. Install pgcrypto once in the disposable
+database with `CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public`
+before running packages in parallel. This avoids concurrent extension creation
+in temporary test schemas. Tests requiring PostgreSQL skip when that variable
+is unset.
 
 ## Architecture
 
@@ -148,6 +151,10 @@ erDiagram
 ```mermaid
 flowchart LR
     Upload["Multipart upload"] --> Limits["Check byte and file limits"]
+    Direct["Optional presigned PUT"] --> Temp["Private uploads/ object"]
+    Temp --> Complete["Authenticated completion"]
+    Complete --> Verify["Bounded download, size and SHA-256 check"]
+    Verify --> Header
     Limits --> Header["Validate JPEG or PNG header and pixel limits"]
     Header --> Decode["Decode image"]
     Decode --> Orient["Auto-Orient<br/>(EXIF)"]
@@ -203,7 +210,7 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-    B["Browser"] -->|"GET /rolls/my-roll"| S["SvelteKit SSR"]
+    B["Browser"] -->|"GET /rolls/my-roll"| S["Next.js SSR"]
     S -->|"GET /api/rolls/my-roll"| A["Go Backend"]
     A -->|"Query photos"| DB[(PostgreSQL)]
     DB -->|"Roll + photos"| A
@@ -252,7 +259,9 @@ flowchart LR
 | POST | `/api/admin/rolls` | Create roll |
 | PATCH | `/api/admin/rolls/:id` | Update roll |
 | DELETE | `/api/admin/rolls/:id` | Delete roll and photos |
-| POST | `/api/admin/rolls/:id/photos` | Upload photos to roll |
+| POST | `/api/admin/rolls/:id/photos` | Upload multipart photos to a roll |
+| POST | `/api/admin/rolls/:id/uploads` | Reserve a private direct upload when enabled |
+| POST | `/api/admin/rolls/:id/uploads/:upload_id/complete` | Verify, process and save one direct upload |
 | POST | `/api/admin/rolls/:id/photos/reorder` | Reorder photos |
 | GET | `/api/admin/photos` | List all photos |
 | GET | `/api/admin/media/:id/:variant` | Read any variant or download the original |
@@ -277,6 +286,7 @@ Inject `DATABASE_URL`, `JWT_SECRET` and any storage credentials through your run
 | `JWT_SECRET` | Yes | — | At least 32 random bytes encoded as hex. Generate once with `openssl rand -hex 32`. |
 | `TRUSTED_PROXY_CIDRS` | No | Empty | Comma-separated direct proxy subnet CIDRs. Empty ignores all forwarded IPs. |
 | `STORAGE_TYPE` | No | `local` | `local` or `s3` |
+| `STORAGE_S3_DIRECT_UPLOADS` | No | `false` | Enable only on verified S3-compatible storage. Requires `STORAGE_TYPE=s3`. |
 | `STORAGE_LOCAL_PATH` | No | `./data/photos` | Local storage path |
 | `LISTEN_HOST` | No | `127.0.0.1` in development, `0.0.0.0` in production | Bind IP. Restrict network access to the intended proxy or use loopback for a local proxy. |
 | `PORT` | No | `8080` | Backend port |
@@ -325,11 +335,94 @@ Public URL generation is separate from private access. A future CDN policy must 
 
 Limits must be positive integers within the startup validation ranges. The file limit cannot exceed the request limit. Only JPEG and PNG uploads with matching extensions are accepted. Size and count violations reject the request with HTTP 413 before saving photos. Other file errors appear in the per-file `failed` list. Busy instances return HTTP 429 with `Retry-After`. Allow temporary disk space for one request per slot and memory for decoding, orientation and resizing. Files within a request are processed sequentially.
 
+### Optional direct uploads
+
+**Leave `STORAGE_S3_DIRECT_UPLOADS=false` until the target provider passes the checks below.**
+The setting is an operator opt-in. Startup never probes a bucket. Local filesystem
+and S3 deployments both default to the existing multipart endpoint. No media
+migration is required. The authenticated roll detail exposes `upload_mode` as
+`multipart` or `direct`. The existing endpoint remains available in either mode.
+
+1. POST `{"filename":"frame.jpg","content_type":"image/jpeg","size":8388608}`
+   to `/api/admin/rolls/{id}/uploads`. The response includes `upload_id`,
+   `upload_url`, `method`, `headers` and `expires_at`. The server validates the
+   extension, type and positive byte count, limits issuance to 120 attempts per
+   user per minute and caps open reservations at `UPLOAD_MAX_FILES` per user.
+2. PUT the raw File with the returned Content-Type. The five-minute SigV4
+   signature binds the host, exact Content-Length and Content-Type. The browser
+   supplies the length. Never forward app credentials, follow redirects or log
+   the URL, including in proxies and telemetry. A URL can be replayed until it
+   expires. It grants write access only to `uploads/{upload_id}/original`.
+3. POST `{"sha256":"<64 hexadecimal characters>"}` to
+   `/api/admin/rolls/{id}/uploads/{upload_id}/complete` using the digest of the
+   selected file. Both POSTs require the authenticated admin session. The upload
+   is bound to the user, session and roll. Completion must start before expiry.
+   A six-minute claim protects the five-minute processing window. The backend
+   streams at most the expected size plus one byte to private scratch storage.
+   It verifies the length and digest and runs the existing JPEG/PNG processor.
+   One processing limit covers multipart and direct completion. No database
+   transaction spans the download, image processing or permanent writes.
+4. The backend writes the validated scratch bytes and generated WebPs under a
+   fresh `photos/{photo_id}/` prefix. It rechecks session validity and commits
+   the photo, roll ordering and completion record together. Existing media
+   visibility checks apply immediately. Originals remain admin-only. Budget for
+   the temporary storage write, backend read and normal permanent writes.
+
+The POST bodies are limited to 8 KiB. Completion returns the multipart
+`uploaded` and `failed` arrays (201). Retry an interrupted completion with
+the same ID and digest. A completed request returns the same photo (200)
+while its record remains. An active claim returns 409, an expired pending
+upload returns 410, and processor saturation returns 429 with Retry-After.
+The PUT alone never adds a photo. Logout prevents completion even if the
+storage URL still works. Allow the upstream proxy enough time for processing.
+
+#### Verification before enabling
+
+1. Use an existing isolated private test bucket and credentials scoped to the
+   test objects. Configure `STORAGE_S3_REGION`, the optional HTTPS
+   `STORAGE_S3_ENDPOINT` and the normal SDK credential source. Set
+   `TEST_S3_UPLOAD_BUCKET` separately. Run the following opt-in test with
+   direct mode still disabled. It writes a small random test key, checks exact,
+   shorter, longer, unknown-length and wrong-type PUTs, reads the result and
+   attempts deletion. It creates no bucket.
+
+   ```bash
+   go test -tags s3integration -count=1 ./internal/storage -run '^TestProviderUploadConstraints$'
+   ```
+
+2. Keep all bucket access private. Permit backend GetObject, PutObject and
+   DeleteObject only on the needed prefixes. Disable public ACLs and bucket
+   grants. Verify anonymous reads fail for staging, originals and variants.
+   Configure bucket CORS for the exact gallery origins, PUT and Content-Type.
+   Keep API CORS separate. The signed endpoint must be browser-reachable
+   without redirects or host rewriting. Check browser preflight and a raw File
+   PUT with the provider in an isolated test setup. Verify the returned size
+   and test a draft and published roll, a hidden photo and a failed decode.
+3. Enable `STORAGE_S3_DIRECT_UPLOADS=true` only on verified deployments.
+   Restart consistently across instances and reload the roll page. To roll
+   back, disable the flag and restart. Existing photos remain available.
+   Recheck when changing endpoint, SDK, browser support or provider.
+
+Local signature tests recompute SigV4 and verify that changing a signed size
+invalidates it. They cannot certify a provider's enforcement, CORS or bucket
+policy. **No live provider has been verified as part of this change.**
+
 ### Storage recovery
 
-Migration `008_storage_cleanup` adds a durable cleanup table and a photo deletion trigger that also handles roll cascades. The uploader reserves keys before writing, then holds a row lock until the photo insert and reservation removal commit together. A crash leaves the reservation eligible for cleanup after ten minutes. Other instances skip locked rows. Failed deletes retry with exponential backoff from one to 64 minutes.
+Migration `008_storage_cleanup` adds a durable cleanup table and a photo deletion trigger that also handles roll cascades. The uploader reserves keys before writing. Writes have a two-minute deadline. A short transaction then claims the untouched reservation and commits its removal with the photo insert. A crash leaves the reservation eligible for cleanup after ten minutes. Other instances skip locked rows. Failed deletes retry with exponential backoff from one to 64 minutes.
 
-Uploads and deletions process small batches of due jobs synchronously. On an idle system or after a large deletion, run the following command with the same database and storage configuration as the server. It processes up to 100 due photos in one invocation.
+Migration `009_pending_uploads` tracks temporary uploads independently of roll,
+session and photo deletion. Successful and invalid objects get an immediate
+best-effort delete. Records remain eligible for a final sweep one hour after
+reservation to catch replays and abandoned PUTs. Failed sweep deletes retry
+after one minute on subsequent activity. A prefix-specific expiry rule for
+`uploads/` is recommended to catch unusually late writes and noncurrent versions
+in versioned buckets. Never apply this rule to `photos/`. Keep the same database
+and storage configuration until pending uploads drain. Check outstanding rows
+with `SELECT count(*), min(cleanup_at) FROM pending_uploads` before rolling back
+009 or changing storage. The down migration drops these records.
+
+Uploads and deletions process small batches of due jobs synchronously. On an idle system or after a large deletion, run the following command with the same database and storage configuration as the server. It processes up to 100 due photos and 100 due temporary uploads per invocation within the command timeout.
 
 ```bash
 ./server cleanup-storage

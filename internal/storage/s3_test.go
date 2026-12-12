@@ -2,14 +2,21 @@ package storage
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NeoRecasata/film-gallery/backend/internal/config"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
@@ -106,5 +113,57 @@ func TestStorageCredentialSources(t *testing.T) {
 	t.Setenv("AWS_ENDPOINT_URL_S3", "http://objects.example.org")
 	if _, err := NewS3Storage(cfg); err == nil {
 		t.Fatal("insecure SDK endpoint accepted")
+	}
+}
+
+// Reconstruct SigV4 independently using the received request size and type.
+// This verifies what was signed, not enforcement by a particular provider.
+func validPutSignature(u *url.URL, size int64, contentType string) bool {
+	q := u.Query()
+	signature := q.Get("X-Amz-Signature")
+	q.Del("X-Amz-Signature")
+	stamp := q.Get("X-Amz-Date")
+	scope := stamp[:8] + "/us-east-1/s3/aws4_request"
+	headers := fmt.Sprintf("content-length:%d\ncontent-type:%s\nhost:%s\n", size, contentType, u.Host)
+	canonical := strings.Join([]string{"PUT", u.EscapedPath(), q.Encode(), headers, q.Get("X-Amz-SignedHeaders"), "UNSIGNED-PAYLOAD"}, "\n")
+	toSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%x", stamp, scope, sha256.Sum256([]byte(canonical)))
+	key := []byte("AWS4example")
+	for _, part := range append(strings.Split(scope, "/"), toSign) {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(part))
+		key = mac.Sum(nil)
+	}
+	return signature == hex.EncodeToString(key)
+}
+
+func TestPresignUpload(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		opts := s3.Options{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("example", "example", "temporary")}
+		if custom {
+			opts.BaseEndpoint = aws.String("https://objects.example.org")
+			opts.UsePathStyle = true
+		}
+		store := S3Storage{client: s3.New(opts), bucket: "test-bucket"}
+		const id = "11111111-1111-1111-1111-111111111111"
+		raw, err := store.PresignUpload(t.Context(), id, "image/jpeg", 501, 5*time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal("invalid URL")
+		}
+		want := "/uploads/" + id + "/original"
+		if custom {
+			want = "/test-bucket" + want
+		}
+		if u.Path != want || u.Scheme != "https" || u.Query().Get("X-Amz-Expires") != "300" ||
+			!validPutSignature(u, 501, "image/jpeg") || validPutSignature(u, 500, "image/jpeg") ||
+			validPutSignature(u, 502, "image/jpeg") || validPutSignature(u, 501, "image/png") {
+			t.Fatal("invalid scope or signature")
+		}
+		if _, err := store.PresignUpload(t.Context(), id, "image/jpeg", 0, time.Minute); err == nil {
+			t.Fatal("signed empty file")
+		}
 	}
 }

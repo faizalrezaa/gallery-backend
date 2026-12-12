@@ -36,7 +36,7 @@ func Cleanup(ctx context.Context, db *sql.DB, store Storage, limit int) error {
 	if failed > 0 {
 		return fmt.Errorf("%d storage cleanup jobs pending retry", failed)
 	}
-	return nil
+	return cleanupUploads(ctx, db, store, limit)
 }
 
 func cleanupOne(ctx context.Context, db *sql.DB, store Storage) (bool, error) {
@@ -92,4 +92,38 @@ func cleanupOne(ctx context.Context, db *sql.DB, store Storage) (bool, error) {
 		return false, err
 	}
 	return len(remaining) > 0, tx.Commit()
+}
+
+// Keep a record past URL expiry even after the initial deletion. PUT URLs
+// can be replayed. Claim a bounded retry window before contacting storage.
+func cleanupUploads(ctx context.Context, db *sql.DB, store Storage, limit int) error {
+	for range limit {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Second {
+			break
+		}
+		var id string
+		err := db.QueryRowContext(ctx, `
+			UPDATE pending_uploads SET cleanup_at=now()+interval '1 minute'
+			WHERE id=(SELECT id FROM pending_uploads
+				WHERE cleanup_at <= now() AND expires_at <= now()
+				  AND (claimed_until IS NULL OR claimed_until <= now())
+				ORDER BY cleanup_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+			RETURNING id`).Scan(&id)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		deleteCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err = store.Delete(deleteCtx, UploadKey(id))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("temporary upload %s pending deletion", id)
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM pending_uploads WHERE id=$1", id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

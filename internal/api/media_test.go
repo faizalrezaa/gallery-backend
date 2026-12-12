@@ -28,7 +28,7 @@ const uploadURL = "/api/admin/rolls/" + roll + "/photos"
 func mediaServers(t *testing.T) (*Server, *Server, string) {
 	t.Helper()
 	a, b := testServers(t)
-	for _, m := range []string{"002_create_photos.up", "003_create_collections.up", "005_create_rolls.up", "006_add_featured_to_photos.up", "008_storage_cleanup.up"} {
+	for _, m := range []string{"002_create_photos.up", "003_create_collections.up", "005_create_rolls.up", "006_add_featured_to_photos.up", "008_storage_cleanup.up", "009_pending_uploads.up"} {
 		migrateTest(t, a.DB, m)
 	}
 	execSQL(t, a.DB, `INSERT INTO rolls(id,title,slug) VALUES ('`+roll+`','test','test');

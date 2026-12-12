@@ -24,3 +24,6 @@ func New(cfg *config.Config) (Storage, error) {
 		return nil, fmt.Errorf("unknown storage type: %s (supported: local, s3)", cfg.StorageType)
 	}
 }
+
+// UploadKey is derived only from PostgreSQL UUIDs, never a client filename.
+func UploadKey(id string) string { return "uploads/" + id + "/original" }

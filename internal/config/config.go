@@ -29,11 +29,12 @@ type Config struct {
 	StorageType      string
 	StorageLocalPath string
 
-	StorageS3Bucket    string
-	StorageS3Endpoint  string
-	StorageS3Region    string
-	StorageS3AccessKey string
-	StorageS3SecretKey string
+	StorageS3DirectUploads bool
+	StorageS3Bucket        string
+	StorageS3Endpoint      string
+	StorageS3Region        string
+	StorageS3AccessKey     string
+	StorageS3SecretKey     string
 
 	UploadMaxRequestMB int
 	UploadMaxFileMB    int
@@ -192,6 +193,17 @@ func (c *Config) loadDeploymentSettings() error {
 			}
 			c.AllowedOrigins = append(c.AllowedOrigins, origin)
 		}
+	}
+	switch getEnvDefault("STORAGE_S3_DIRECT_UPLOADS", "false") {
+	case "true":
+		if c.StorageType != "s3" {
+			return fmt.Errorf("direct uploads require STORAGE_TYPE=s3")
+		}
+		c.StorageS3DirectUploads = true
+	case "false":
+		c.StorageS3DirectUploads = false
+	default:
+		return fmt.Errorf("STORAGE_S3_DIRECT_UPLOADS must be true or false")
 	}
 	if c.StorageType == "s3" {
 		if err := c.ValidateStorageEndpoint(c.StorageS3Endpoint); err != nil {

@@ -96,7 +96,12 @@ func NewRouter(s *Server) http.Handler {
 		r.Get("/rolls/{id}", s.handleGetRoll)
 		r.Patch("/rolls/{id}", s.handleUpdateRoll)
 		r.Delete("/rolls/{id}", s.handleDeleteRoll)
-		r.With(s.limitUploads()).Post("/rolls/{id}/photos", s.handleUploadRollPhotos)
+		limit := s.limitUploads()
+		r.With(limit).Post("/rolls/{id}/photos", s.handleUploadRollPhotos)
+		if s.Config.StorageS3DirectUploads {
+			r.Post("/rolls/{id}/uploads", s.handleInitiateUpload)
+			r.With(limit).Post("/rolls/{id}/uploads/{uploadID}/complete", s.handleCompleteUpload)
+		}
 		r.Post("/rolls/{id}/photos/reorder", s.handleReorderRollPhotos)
 
 		// Collections

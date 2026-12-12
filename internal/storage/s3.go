@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -89,4 +92,27 @@ func (s *S3Storage) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("deleting from S3: %w", err)
 	}
 	return nil
+}
+
+// PresignUpload authorizes only a temporary object. The browser sets its own
+// Content-Length from the File. Fail closed if the SDK omits either constraint.
+func (s *S3Storage) PresignUpload(ctx context.Context, id, contentType string, size int64, ttl time.Duration) (string, error) {
+	if size <= 0 || ttl <= 0 {
+		return "", fmt.Errorf("invalid upload constraints")
+	}
+	req, err := s3.NewPresignClient(s.client).PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(s.bucket), Key: aws.String(UploadKey(id)),
+		ContentType: aws.String(contentType), ContentLength: aws.Int64(size),
+	}, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return "", fmt.Errorf("unable to sign upload")
+	}
+	u, err := url.Parse(req.URL)
+	if err != nil || req.Method != "PUT" ||
+		u.Query().Get("X-Amz-SignedHeaders") != "content-length;content-type;host" ||
+		req.SignedHeader.Get("Content-Length") != strconv.FormatInt(size, 10) ||
+		req.SignedHeader.Get("Content-Type") != contentType {
+		return "", fmt.Errorf("missing signed upload constraints")
+	}
+	return req.URL, nil
 }

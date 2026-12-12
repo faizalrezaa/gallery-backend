@@ -156,7 +156,14 @@ func (s *Server) handleGetRoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	roll.PhotoCount = len(roll.Photos)
-	JSON(w, http.StatusOK, roll)
+	mode := "multipart"
+	if s.Config.StorageS3DirectUploads {
+		mode = "direct"
+	}
+	JSON(w, http.StatusOK, struct {
+		models.Roll
+		UploadMode string `json:"upload_mode"`
+	}{roll, mode})
 }
 
 func (s *Server) handleUpdateRoll(w http.ResponseWriter, r *http.Request) {

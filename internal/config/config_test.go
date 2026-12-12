@@ -110,3 +110,23 @@ func TestDevelopmentBindsLoopback(t *testing.T) {
 		t.Fatalf("development defaults: %v", err)
 	}
 }
+
+func TestDirectUploadsOptIn(t *testing.T) {
+	c := Config{StorageType: "s3", ListenHost: "127.0.0.1", Port: "8080"}
+	t.Setenv("STORAGE_S3_DIRECT_UPLOADS", "")
+	if err := c.loadDeploymentSettings(); err != nil || c.StorageS3DirectUploads {
+		t.Fatal("direct uploads enabled by default")
+	}
+	t.Setenv("STORAGE_S3_DIRECT_UPLOADS", "yes")
+	if c.loadDeploymentSettings() == nil {
+		t.Fatal("accepted invalid direct setting")
+	}
+	t.Setenv("STORAGE_S3_DIRECT_UPLOADS", "true")
+	if err := c.loadDeploymentSettings(); err != nil || !c.StorageS3DirectUploads {
+		t.Fatal("opt-in failed")
+	}
+	c.StorageType = "local"
+	if c.loadDeploymentSettings() == nil {
+		t.Fatal("direct local uploads allowed")
+	}
+}

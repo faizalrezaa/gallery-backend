@@ -14,6 +14,7 @@ const contextUserKey contextKey = "user"
 
 // ContextUser holds the authenticated user's claims extracted from the JWT.
 type ContextUser struct {
+	SessionID    string
 	UserID       string
 	TokenVersion int
 }
@@ -61,7 +62,7 @@ func RequireAuth(svc *JWTService, db *sql.DB) func(http.Handler) http.Handler {
 				return
 			}
 
-			user := &ContextUser{UserID: claims.Subject, TokenVersion: *claims.TokenVersion}
+			user := &ContextUser{SessionID: claims.SessionID, UserID: claims.Subject, TokenVersion: *claims.TokenVersion}
 			ctx := context.WithValue(r.Context(), contextUserKey, user)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

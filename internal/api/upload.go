@@ -38,6 +38,21 @@ func (s *Server) limitUploads() func(http.Handler) http.Handler {
 	}
 }
 
+func uploadScratch() (*os.File, func(), error) {
+	f, err := os.CreateTemp("", "gallery-upload-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	// Unlink immediately where supported, otherwise remove after close.
+	removeOnClose := os.Remove(f.Name()) != nil
+	return f, func() {
+		f.Close()
+		if removeOnClose {
+			_ = os.Remove(f.Name())
+		}
+	}, nil
+}
+
 type uploadFile struct {
 	name string
 	data *io.SectionReader
@@ -89,6 +104,11 @@ func (s *Server) readUploads(r *http.Request, scratch *os.File) ([]uploadFile, e
 	return files, nil
 }
 
+type failedUpload struct {
+	Filename string `json:"filename"`
+	Error    string `json:"error"`
+}
+
 func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) {
 	rollID := chi.URLParam(r, "id")
 	maxBytes := int64(s.Config.UploadMaxRequestMB) << 20
@@ -106,16 +126,12 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	scratch, err := os.CreateTemp("", "gallery-upload-*")
+	scratch, cleanup, err := uploadScratch()
 	if err != nil {
 		Error(w, 500, "cannot stage upload")
 		return
 	}
-	// On Linux the file disappears immediately and is released even on crash.
-	if err := os.Remove(scratch.Name()); err != nil {
-		defer os.Remove(scratch.Name())
-	}
-	defer scratch.Close()
+	defer cleanup()
 	controller := http.NewResponseController(w)
 	// Server write deadlines start when request headers have been read.
 	// Reserve time for the multipart body, then renew for each sequential job.
@@ -134,10 +150,6 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	_ = controller.SetReadDeadline(time.Time{})
-	type failedUpload struct {
-		Filename string `json:"filename"`
-		Error    string `json:"error"`
-	}
 	uploaded := []models.Photo{}
 	failed := []failedUpload{}
 	defer s.cleanupStorage()
@@ -152,7 +164,7 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		_ = controller.SetWriteDeadline(time.Now().Add(2*time.Minute + responseTimeout))
-		photo, err := s.storePhoto(r.Context(), rollID, file.data, processed)
+		photo, err := s.storePhoto(r.Context(), rollID, file.data, processed, nil)
 		if err != nil {
 			log.Printf("photo upload failed for roll %s", rollID)
 			failed = append(failed, failedUpload{file.name, "failed to store photo"})
@@ -163,7 +175,7 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 	JSON(w, http.StatusCreated, map[string]any{"uploaded": uploaded, "failed": failed})
 }
 
-func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.SectionReader, image *media.Processed) (*models.Photo, error) {
+func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.SectionReader, image *media.Processed, claim *uploadClaim) (*models.Photo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var id string
@@ -179,22 +191,19 @@ func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.Section
 		keys = append(keys, variants[name])
 	}
 
-	// Commit the recovery record first. Claim it with a transactional DELETE
-	// before writing. Cleanup skips the lock, rollback restores the record,
-	// and the only successful commit also creates the photo.
+	// Reserve the keys durably. The two-minute storage deadline is well
+	// inside the ten-minute crash recovery window. No connection is held
+	// during the writes. Claim the reservation before publishing.
 	_, err := s.DB.ExecContext(ctx, `INSERT INTO storage_cleanup (photo_id,object_keys,retry_at)
 		VALUES ($1,$2,now()+interval '10 minutes')`, id, pq.Array(keys))
 	if err != nil {
 		return nil, err
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
+	committed := false
 	defer func() {
-		if tx.Rollback() == nil {
-			// The request may have disconnected. Make failed writes eligible
-			// immediately. The original deadline covers crashes and DB outages.
+		if !committed {
+			// A successful commit already removed the reservation, even
+			// if its acknowledgement was lost.
 			recovery, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if _, err := s.DB.ExecContext(recovery, "UPDATE storage_cleanup SET retry_at=now() WHERE photo_id=$1", id); err != nil {
@@ -202,9 +211,6 @@ func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.Section
 			}
 		}
 	}()
-	if err := tx.QueryRowContext(ctx, "DELETE FROM storage_cleanup WHERE photo_id=$1 RETURNING photo_id", id).Scan(&id); err != nil {
-		return nil, err
-	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -217,6 +223,19 @@ func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.Section
 		}
 	}
 
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, "DELETE FROM storage_cleanup WHERE photo_id=$1 AND attempts=0 RETURNING photo_id", id).Scan(&id); err != nil {
+		return nil, err
+	}
+	if claim != nil {
+		if err := claim.finish(ctx, tx, id); err != nil {
+			return nil, err
+		}
+	}
 	var rollSlug string
 	// Serialize numbering only after all object writes have completed.
 	if err := tx.QueryRowContext(ctx, "SELECT slug FROM rolls WHERE id=$1 FOR UPDATE", rollID).Scan(&rollSlug); err != nil {
@@ -248,6 +267,7 @@ func (s *Server) storePhoto(ctx context.Context, rollID string, file *io.Section
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	committed = true
 	photo.URLs = variantURLs(adminMedia, id, variants)
 	return &photo, nil
 }
