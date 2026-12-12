@@ -1,17 +1,21 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
 
 type Config struct {
-	DatabaseURL string
-	JWTSecret   string
-	Port        string
+	DatabaseURL    string
+	JWTSecret      []byte
+	TrustedProxies []netip.Prefix
+	Port           string
 
 	StorageType      string
 	StorageLocalPath string
@@ -35,7 +39,6 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		JWTSecret:          os.Getenv("JWT_SECRET"),
 		Port:               getEnvDefault("PORT", "8080"),
 		StorageType:        getEnvDefault("STORAGE_TYPE", "local"),
 		StorageLocalPath:   getEnvDefault("STORAGE_LOCAL_PATH", "./data/photos"),
@@ -54,8 +57,27 @@ func Load() (*Config, error) {
 	if cfg.DatabaseURL == "" {
 		return nil, fmt.Errorf("DATABASE_URL is required")
 	}
-	if cfg.JWTSecret == "" {
-		return nil, fmt.Errorf("JWT_SECRET is required")
+	secret, err := hex.DecodeString(os.Getenv("JWT_SECRET"))
+	if err != nil || len(secret) < 32 {
+		return nil, fmt.Errorf("JWT_SECRET must contain at least 32 random bytes encoded as hex (openssl rand -hex 32)")
+	}
+	distinct := make(map[byte]bool)
+	for _, b := range secret {
+		distinct[b] = true
+	}
+	if len(distinct) < 16 {
+		return nil, fmt.Errorf("JWT_SECRET is too repetitive, generate it with openssl rand -hex 32")
+	}
+	cfg.JWTSecret = secret
+
+	if proxies := os.Getenv("TRUSTED_PROXY_CIDRS"); proxies != "" {
+		for _, value := range strings.Split(proxies, ",") {
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+			if err != nil || prefix.Bits() == 0 {
+				return nil, fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q", value)
+			}
+			cfg.TrustedProxies = append(cfg.TrustedProxies, prefix)
+		}
 	}
 
 	return cfg, nil

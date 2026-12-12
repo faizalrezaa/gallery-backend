@@ -31,7 +31,6 @@ func NewRouter(s *Server) http.Handler {
 	// Global middleware
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(chimiddleware.RealIP)
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   []string{"http://localhost:5173", "http://localhost:3000"},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
@@ -54,21 +53,20 @@ func NewRouter(s *Server) http.Handler {
 
 	// Auth routes
 	r.Route("/api/auth", func(r chi.Router) {
-		r.Post("/setup", s.handleSetup)
 		r.Post("/login", s.handleLogin)
 		r.Post("/refresh", s.handleRefresh)
 		r.Post("/logout", s.handleLogout)
 
 		// Protected auth routes
 		r.Group(func(r chi.Router) {
-			r.Use(auth.RequireAuth(s.JWT))
+			r.Use(auth.RequireAuth(s.JWT, s.DB))
 			r.Post("/change-password", s.handleChangePassword)
 		})
 	})
 
 	// Admin routes (protected)
 	r.Route("/api/admin", func(r chi.Router) {
-		r.Use(auth.RequireAuth(s.JWT))
+		r.Use(auth.RequireAuth(s.JWT, s.DB))
 
 		// Stats
 		r.Get("/stats", s.handleAdminStats)

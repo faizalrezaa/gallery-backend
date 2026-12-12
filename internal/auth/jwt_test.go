@@ -1,110 +1,114 @@
 package auth
 
 import (
+	"crypto/rand"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
-const testSecret = "test-secret-key-for-testing"
+const testUser = "22fc7bc7-54da-42ea-8bb4-a34807a62cda"
 
-func TestGenerateAndValidateAccessToken(t *testing.T) {
-	svc := NewJWTService(testSecret)
-	userID := "user-123"
-	email := "test@example.com"
+func newTestJWTService() *JWTService {
+	return NewJWTService([]byte(rand.Text() + rand.Text()))
+}
 
-	token, err := svc.GenerateAccessToken(userID, email)
+func TestTokenSeparation(t *testing.T) {
+	svc := newTestJWTService()
+	pair, err := svc.Issue(testUser, "session", 0)
 	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
+		t.Fatal(err)
 	}
-	if token == "" {
-		t.Fatal("GenerateAccessToken() returned empty token")
+	a, err := svc.ValidateAccessToken(pair.Access)
+	if err != nil || a.Subject != testUser || a.SessionID != "session" || *a.TokenVersion != 0 {
+		t.Fatalf("access claims: %+v, %v", a, err)
 	}
-
-	claims, err := svc.ValidateAccessToken(token)
-	if err != nil {
-		t.Fatalf("ValidateAccessToken() error = %v", err)
+	r, err := svc.ValidateRefreshToken(pair.Refresh)
+	if err != nil || r.ID == a.ID || r.SessionID != a.SessionID || r.Subject != testUser {
+		t.Fatalf("refresh claims: %+v, %v", r, err)
 	}
-	if claims.UserID != userID {
-		t.Errorf("claims.UserID = %q, want %q", claims.UserID, userID)
+	if _, err := svc.ValidateAccessToken(pair.Refresh); err == nil {
+		t.Fatal("refresh accepted as access")
 	}
-	if claims.Email != email {
-		t.Errorf("claims.Email = %q, want %q", claims.Email, email)
+	if _, err := svc.ValidateRefreshToken(pair.Access); err == nil {
+		t.Fatal("access accepted as refresh")
+	}
+	if _, err := newTestJWTService().ValidateAccessToken(pair.Access); err == nil {
+		t.Fatal("accepted foreign key")
 	}
 }
 
-func TestGenerateAndValidateRefreshToken(t *testing.T) {
-	svc := NewJWTService(testSecret)
-	userID := "user-456"
-	tokenVersion := 3
-
-	token, err := svc.GenerateRefreshToken(userID, tokenVersion)
+func TestStrictJWTValidation(t *testing.T) {
+	svc := newTestJWTService()
+	pair, err := svc.Issue(testUser, "session", 1)
 	if err != nil {
-		t.Fatalf("GenerateRefreshToken() error = %v", err)
+		t.Fatal(err)
 	}
-	if token == "" {
-		t.Fatal("GenerateRefreshToken() returned empty token")
-	}
-
-	claims, err := svc.ValidateRefreshToken(token)
-	if err != nil {
-		t.Fatalf("ValidateRefreshToken() error = %v", err)
-	}
-	if claims.UserID != userID {
-		t.Errorf("claims.UserID = %q, want %q", claims.UserID, userID)
-	}
-	if claims.TokenVersion != tokenVersion {
-		t.Errorf("claims.TokenVersion = %d, want %d", claims.TokenVersion, tokenVersion)
+	for _, tc := range []struct {
+		name, token   string
+		key, otherKey []byte
+		validate      func(string) (*Claims, error)
+	}{
+		{"access", pair.Access, svc.accessKey, svc.refreshKey, svc.ValidateAccessToken},
+		{"refresh", pair.Refresh, svc.refreshKey, svc.accessKey, svc.ValidateRefreshToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid, err := tc.validate(tc.token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reject := func(name string, method jwt.SigningMethod, key []byte, claims Claims) {
+				t.Helper()
+				raw, err := jwt.NewWithClaims(method, claims).SignedString(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tc.validate(raw); err == nil {
+					t.Errorf("accepted %s", name)
+				}
+			}
+			reject("HS512", jwt.SigningMethodHS512, tc.key, *valid)
+			reject("opposite key", jwt.SigningMethodHS256, tc.otherKey, *valid)
+			negative := -1
+			for name, change := range map[string]func(*Claims){
+				"wrong purpose":    func(c *Claims) { c.Purpose = "other" },
+				"no purpose":       func(c *Claims) { c.Purpose = "" },
+				"no issuer":        func(c *Claims) { c.Issuer = "" },
+				"wrong audience":   func(c *Claims) { c.Audience = jwt.ClaimStrings{"other"} },
+				"no subject":       func(c *Claims) { c.Subject = "" },
+				"bad subject":      func(c *Claims) { c.Subject = "bad" },
+				"no session":       func(c *Claims) { c.SessionID = "" },
+				"no token ID":      func(c *Claims) { c.ID = "" },
+				"no version":       func(c *Claims) { c.TokenVersion = nil },
+				"negative version": func(c *Claims) { c.TokenVersion = &negative },
+				"no expiry":        func(c *Claims) { c.ExpiresAt = nil },
+				"expired": func(c *Claims) {
+					c.IssuedAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
+					c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Second))
+				},
+				"excess lifetime":  func(c *Claims) { c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(8 * 24 * time.Hour)) },
+				"no issued at":     func(c *Claims) { c.IssuedAt = nil },
+				"future issued at": func(c *Claims) { c.IssuedAt = jwt.NewNumericDate(time.Now().Add(time.Minute)) },
+			} {
+				c := *valid
+				change(&c)
+				reject(name, jwt.SigningMethodHS256, tc.key, c)
+			}
+		})
 	}
 }
 
-func TestExpiredAccessToken(t *testing.T) {
-	svc := NewJWTService(testSecret)
-	// Override TTL to a negative duration to produce an already-expired token
-	svc.accessTokenTTL = -1 * time.Minute
-
-	token, err := svc.GenerateAccessToken("user-789", "expired@example.com")
-	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
+func TestPasswordPolicy(t *testing.T) {
+	for _, password := range []string{"", "short", strings.Repeat(" ", 20), strings.Repeat("é", 14), strings.Repeat("é", 37)} {
+		if ValidatePassword(password) == nil {
+			t.Errorf("accepted invalid password of %d bytes", len(password))
+		}
 	}
-
-	_, err = svc.ValidateAccessToken(token)
-	if err == nil {
-		t.Fatal("ValidateAccessToken() expected error for expired token, got nil")
-	}
-}
-
-func TestInvalidTokenVersion(t *testing.T) {
-	svc := NewJWTService(testSecret)
-
-	// Generate a refresh token with version 1
-	token, err := svc.GenerateRefreshToken("user-abc", 1)
-	if err != nil {
-		t.Fatalf("GenerateRefreshToken() error = %v", err)
-	}
-
-	// Validate and check that version is 1 (caller is responsible for comparing versions)
-	claims, err := svc.ValidateRefreshToken(token)
-	if err != nil {
-		t.Fatalf("ValidateRefreshToken() error = %v", err)
-	}
-
-	// Simulate a version mismatch: expected version 2, got 1
-	expectedVersion := 2
-	if claims.TokenVersion == expectedVersion {
-		t.Errorf("expected token version mismatch: got %d == %d", claims.TokenVersion, expectedVersion)
-	}
-}
-
-func TestWrongSecret(t *testing.T) {
-	svc := NewJWTService(testSecret)
-	token, err := svc.GenerateAccessToken("user-xyz", "secret@example.com")
-	if err != nil {
-		t.Fatalf("GenerateAccessToken() error = %v", err)
-	}
-
-	wrongSvc := NewJWTService("wrong-secret-key")
-	_, err = wrongSvc.ValidateAccessToken(token)
-	if err == nil {
-		t.Fatal("ValidateAccessToken() expected error for wrong secret, got nil")
+	for _, password := range []string{"fifteen letters", strings.Repeat("é", 36)} {
+		if err := ValidatePassword(password); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

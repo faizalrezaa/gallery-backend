@@ -62,6 +62,7 @@ graph TB
     Client -->|"/api/*"| Router
     SSR -->|"API_URL"| Router
     Router --> Auth
+    Auth --> DB
     Router --> Handlers
     Handlers --> DB
     Handlers --> Media
@@ -78,6 +79,19 @@ erDiagram
         string email UK
         string password_hash
         int token_version
+    }
+
+    AUTH_SESSIONS {
+        string id PK
+        uuid user_id FK
+        bytea refresh_hash
+        timestamptz expires_at
+    }
+
+    AUTH_RATE_LIMITS {
+        string bucket PK
+        int attempts
+        timestamptz expires_at
     }
 
     ROLLS {
@@ -132,6 +146,7 @@ erDiagram
         jsonb value
     }
 
+    USERS ||--o{ AUTH_SESSIONS : "has"
     ROLLS ||--o{ PHOTOS : "contains"
     ROLLS ||--o| PHOTOS : "cover"
     COLLECTIONS ||--o| PHOTOS : "cover"
@@ -165,7 +180,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph Setup["First-Run Setup"]
-        S1["POST /api/auth/setup"] --> S2["Admin account created"]
+        S1["Private bootstrap-admin CLI"] --> S2["Admin account created"]
     end
 
     subgraph Login["Login"]
@@ -175,17 +190,18 @@ flowchart TB
     end
 
     subgraph Request["Authenticated Request"]
-        R1["Request + Bearer token"] --> R2{Token valid?}
+        R1["Request + Bearer token"] --> R2{Token and session valid?}
         R2 -->|Yes| R3["200 OK"]
         R2 -->|Expired| R4["401 Unauthorized"]
         R4 --> R5["POST /api/auth/refresh<br/>+ cookie"]
-        R5 --> R6["New access token"]
+        R5 --> R6["Rotate refresh cookie and issue access token"]
         R6 --> R7["Retry original request"]
     end
 
     subgraph Revoke["Session Revocation"]
         V1["POST /api/auth/change-password"] --> V2["Increment token_version"]
-        V2 --> V3["All refresh tokens invalidated"]
+        V2 --> V3["All access and refresh tokens invalidated"]
+        V4["POST /api/auth/logout"] --> V5["Delete current session"]
     end
 
     Setup --> Login
@@ -221,8 +237,8 @@ flowchart LR
 
 ### Prerequisites
 
-- Go 1.22+ (with CGO enabled)
-- Node.js 18+
+- Go 1.26.1+ (with CGO enabled)
+- Node.js 22.18+ (including native TypeScript support for the auth tests)
 - PostgreSQL 16 (or Docker)
 
 ### Development Setup
@@ -237,8 +253,11 @@ docker run --rm -d --name gallery-db -p 5432:5432 \
 
 # Backend
 cd backend
-DATABASE_URL="postgres://gallery:gallery@localhost:5432/gallery?sslmode=disable" \
-JWT_SECRET=dev-secret go run ./cmd/server
+export DATABASE_URL="postgres://gallery:gallery@localhost:5432/gallery?sslmode=disable"
+export JWT_SECRET="$(openssl rand -hex 32)"
+# Run once on a new database. The CLI applies migrations and prompts privately.
+go run ./cmd/server bootstrap-admin --email=your@email.com
+go run ./cmd/server
 # → http://localhost:8080
 
 # Frontend (separate terminal)
@@ -248,13 +267,17 @@ npm run dev
 # → http://localhost:5173 (proxies API to :8080)
 ```
 
-Visit `http://localhost:5173/admin/setup` to create your admin account.
+Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a second user, including when two commands run concurrently.
 
 ### Running Tests
 
 ```bash
-cd backend && go test ./...
-cd frontend && npm run check
+(cd backend && go test ./...)
+(cd frontend && npm run check && node tests/auth.test.mjs)
+
+# Use a disposable PostgreSQL database with schema creation and pgcrypto privileges.
+# The database integration tests skip when TEST_DATABASE_URL is unset.
+(cd backend && TEST_DATABASE_URL="postgres://gallery:gallery@localhost:5432/gallery?sslmode=disable" go test -race -count=1 ./internal/api)
 ```
 
 ## API
@@ -276,9 +299,8 @@ cd frontend && npm run check
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/auth/setup` | Create admin account (first-run only) |
 | POST | `/api/auth/login` | Log in |
-| POST | `/api/auth/refresh` | Refresh access token |
+| POST | `/api/auth/refresh` | Rotate the refresh cookie and issue a new access token |
 | POST | `/api/auth/logout` | Log out |
 | POST | `/api/auth/change-password` | Change password |
 
@@ -310,12 +332,34 @@ All configuration via environment variables. See `backend/.env.example` for the 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `DATABASE_URL` | Yes | — | PostgreSQL connection string |
-| `JWT_SECRET` | Yes | — | Secret for signing JWTs |
+| `JWT_SECRET` | Yes | — | At least 32 random bytes encoded as hex. Generate once with `openssl rand -hex 32`. |
+| `TRUSTED_PROXY_CIDRS` | No | Empty | Comma-separated direct proxy subnet CIDRs. Empty ignores all forwarded IPs. |
 | `STORAGE_TYPE` | No | `local` | `local` or `s3` |
 | `STORAGE_LOCAL_PATH` | No | `./data/photos` | Local storage path |
 | `PORT` | No | `8080` | Backend port |
 
+### Authentication on EC2
+
+Use the same persistent `JWT_SECRET` and RDS PostgreSQL writer on every instance. Startup rejects malformed, short or highly repetitive keys. Access and refresh signatures use separately derived keys. Keep instance clocks synchronized. Serve the application over HTTPS so the browser sends the Secure, HttpOnly, SameSite=Strict cookie.
+
+Migration `007_auth_state` runs on startup and adds `auth_sessions` and `auth_rate_limits`. Drain old app instances during cutover. The new token format requires signing in again, and old instances still expose the old authentication endpoints. The down migration drops both tables and discards sessions and counters.
+
+For an ALB connected directly to EC2, restrict inbound application traffic to the ALB security group. Set `TRUSTED_PROXY_CIDRS` to the actual ALB subnet CIDRs, for example `10.0.1.0/24,10.0.2.0/24`. Keep [ALB forwarding in append mode](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html). Only the last address appended by a trusted direct peer is used. Missing or invalid values fall back to the socket peer. Without this configuration, clients behind the ALB share its IP limits.
+
+Access tokens last 15 minutes. Each successful refresh replaces the single-use cookie for another seven days. PostgreSQL stores a hash of the current refresh ID. Concurrent redemption has one winner. Rejected duplicates leave the current session and cookie intact. Logout revokes the session. Password changes and resets invalidate all sessions through the user token version. Expiry takes effect immediately. Login and refresh requests occasionally delete bounded batches of expired rows.
+
+| Operation | Shared fixed-window limit |
+|---|---|
+| Login | 10 requests per IP per 15 minutes |
+| Login failures | 5 per account and IP per 15 minutes. After 5 account-wide attempts, each IP is limited to 2 in its window. A successful login resets the account counter and that account/IP counter. |
+| Refresh | 30 requests per IP per minute |
+| Password change | 5 requests per authenticated user per 15 minutes |
+
+Throttled responses return HTTP 429 with `Retry-After` in seconds. Attempts reserve capacity before password verification. The account limit tightens independent IP budgets so one source cannot lock every other source out.
+
 ## Password Recovery
+
+Bootstrap, password changes and resets require at least 15 Unicode characters, up to bcrypt's 72-byte limit. Blank passwords are rejected. Existing password hashes continue to work. Reset any weak existing password using the private terminal prompt.
 
 ```bash
 ./server reset-password --email=your@email.com

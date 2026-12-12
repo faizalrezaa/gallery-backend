@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -13,8 +14,8 @@ const contextUserKey contextKey = "user"
 
 // ContextUser holds the authenticated user's claims extracted from the JWT.
 type ContextUser struct {
-	UserID string
-	Email  string
+	UserID       string
+	TokenVersion int
 }
 
 func jsonError(w http.ResponseWriter, message string, status int) {
@@ -25,7 +26,7 @@ func jsonError(w http.ResponseWriter, message string, status int) {
 
 // RequireAuth is an HTTP middleware that validates a Bearer JWT in the
 // Authorization header and stores the claims in the request context.
-func RequireAuth(svc *JWTService) func(http.Handler) http.Handler {
+func RequireAuth(svc *JWTService, db *sql.DB) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
@@ -46,10 +47,21 @@ func RequireAuth(svc *JWTService) func(http.Handler) http.Handler {
 				return
 			}
 
-			user := &ContextUser{
-				UserID: claims.UserID,
-				Email:  claims.Email,
+			var active bool
+			err = db.QueryRowContext(r.Context(), `SELECT EXISTS (
+				SELECT 1 FROM auth_sessions s JOIN users u ON u.id = s.user_id
+				WHERE s.id = $1 AND u.id = $2 AND u.token_version = $3 AND s.expires_at > now()
+			)`, claims.SessionID, claims.Subject, *claims.TokenVersion).Scan(&active)
+			if err != nil {
+				jsonError(w, "session check failed", http.StatusServiceUnavailable)
+				return
 			}
+			if !active {
+				jsonError(w, "session expired", http.StatusUnauthorized)
+				return
+			}
+
+			user := &ContextUser{UserID: claims.Subject, TokenVersion: *claims.TokenVersion}
 			ctx := context.WithValue(r.Context(), contextUserKey, user)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

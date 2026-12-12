@@ -1,9 +1,11 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"net/http"
+	"net/mail"
 	"os"
 	"strings"
 	"syscall"
@@ -20,9 +22,25 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "reset-password" {
-		resetPassword()
-		return
+	var command, email string
+	if len(os.Args) > 1 {
+		command = os.Args[1]
+		if command != "bootstrap-admin" && command != "reset-password" {
+			log.Fatal("Expected bootstrap-admin or reset-password")
+		}
+		if len(os.Args) != 3 || !strings.HasPrefix(os.Args[2], "--email=") {
+			log.Fatalf("Usage: server %s --email=user@example.com", command)
+		}
+		email = strings.TrimSpace(strings.TrimPrefix(os.Args[2], "--email="))
+		if email == "" {
+			log.Fatal("Email is required")
+		}
+		if command == "bootstrap-admin" {
+			address, err := mail.ParseAddress(email)
+			if err != nil || address.Address != email {
+				log.Fatal("Invalid email address")
+			}
+		}
 	}
 
 	cfg, err := config.Load()
@@ -36,8 +54,15 @@ func main() {
 	}
 	defer database.Close()
 
-	if err := db.RunMigrations(database, cfg.MigrationsPath); err != nil {
-		log.Fatalf("Failed to run migrations: %v", err)
+	if command != "reset-password" {
+		if err := db.RunMigrations(database, cfg.MigrationsPath); err != nil {
+			log.Fatalf("Failed to run migrations: %v", err)
+		}
+	}
+
+	if command != "" {
+		adminPassword(database, email, command == "bootstrap-admin")
+		return
 	}
 
 	store, err := storage.New(cfg)
@@ -64,56 +89,32 @@ func main() {
 	}
 }
 
-func resetPassword() {
-	cfg, err := config.Load()
-	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
-	}
-
-	database, err := db.Connect(cfg.DatabaseURL)
-	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
-	}
-	defer database.Close()
-
-	var email string
-	for _, arg := range os.Args[2:] {
-		if strings.HasPrefix(arg, "--email=") {
-			email = strings.TrimPrefix(arg, "--email=")
-		}
-	}
-	if email == "" {
-		log.Fatal("Usage: server reset-password --email=user@example.com")
-	}
-
+func adminPassword(database *sql.DB, email string, bootstrap bool) {
 	fmt.Print("New password: ")
 	passwordBytes, err := term.ReadPassword(int(syscall.Stdin))
 	fmt.Println() // newline after hidden input
 	if err != nil {
 		log.Fatalf("Failed to read password: %v", err)
 	}
-	password := string(passwordBytes)
-	if password == "" {
-		log.Fatal("Password cannot be empty")
+	if err := auth.ValidatePassword(string(passwordBytes)); err != nil {
+		log.Fatal(err)
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword(passwordBytes, bcrypt.DefaultCost)
 	if err != nil {
 		log.Fatalf("Failed to hash password: %v", err)
 	}
 
-	result, err := database.Exec(
-		"UPDATE users SET password_hash = $1, token_version = token_version + 1 WHERE email = $2",
-		string(hash), email,
-	)
-	if err != nil {
-		log.Fatalf("Failed to update password: %v", err)
+	if bootstrap {
+		if err := auth.BootstrapAdmin(database, email, string(hash)); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Administrator created.")
+		return
 	}
 
-	n, _ := result.RowsAffected()
-	if n == 0 {
-		log.Fatalf("No user found with email: %s", email)
+	if err := auth.ResetPassword(database, email, string(hash)); err != nil {
+		log.Fatal(err)
 	}
-
 	fmt.Println("Password reset successfully. All sessions have been invalidated.")
 }
