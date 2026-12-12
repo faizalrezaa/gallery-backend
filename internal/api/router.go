@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -22,6 +23,7 @@ type Server struct {
 	Storage   storage.Storage
 	JWT       *auth.JWTService
 	Processor *media.Processor
+	draining  atomic.Bool
 }
 
 // NewRouter builds the chi router with all middleware and route registrations.
@@ -29,20 +31,24 @@ func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
 
 	// Global middleware
-	r.Use(chimiddleware.Logger)
+	r.Use(s.logRequest)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(cors.Handler(cors.Options{
-		AllowedOrigins:   []string{"http://localhost:5173", "http://localhost:3000"},
-		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
-		AllowCredentials: true,
-		MaxAge:           300,
-	}))
+	// go-chi/cors treats an empty allowlist as all origins.
+	if len(s.Config.AllowedOrigins) > 0 {
+		r.Use(cors.Handler(cors.Options{
+			AllowedOrigins:   s.Config.AllowedOrigins,
+			AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+			AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
+			AllowCredentials: true,
+			MaxAge:           300,
+		}))
+	}
 
 	// Public routes
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/media/{id}/{variant}", s.handlePublicMedia)
 		r.Get("/health", s.handleHealth)
+		r.Get("/ready", s.handleReady)
 		r.Get("/photos", s.handleListPhotos)
 		r.Get("/photos/{slug}", s.handleGetPhoto)
 		r.Get("/collections", s.handleListCollections)
@@ -112,6 +118,7 @@ func NewRouter(s *Server) http.Handler {
 // --- Public handlers ---
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	JSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

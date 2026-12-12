@@ -2,7 +2,6 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -27,8 +26,7 @@ func (s *Server) handleCreateRoll(w http.ResponseWriter, r *http.Request) {
 		Location    *string    `json:"location"`
 		ShotAt      *time.Time `json:"shot_at"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 	if req.Title == "" {
@@ -165,8 +163,7 @@ func (s *Server) handleUpdateRoll(w http.ResponseWriter, r *http.Request) {
 	rollID := chi.URLParam(r, "id")
 
 	var req map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 
@@ -276,8 +273,7 @@ func (s *Server) handleReorderRollPhotos(w http.ResponseWriter, r *http.Request)
 			SortOrder int    `json:"sort_order"`
 		} `json:"orders"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 

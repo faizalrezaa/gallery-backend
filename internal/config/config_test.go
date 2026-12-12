@@ -1,8 +1,10 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAuthConfiguration(t *testing.T) {
@@ -51,5 +53,60 @@ func TestImageLimits(t *testing.T) {
 	t.Setenv("IMAGE_MAX_CONCURRENT", "2")
 	if err := c.loadImageLimits(); err != nil || c.ImageMaxConcurrent != 2 {
 		t.Fatal("valid override rejected")
+	}
+}
+
+func TestDeploymentConfig(t *testing.T) {
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("DATABASE_URL", "postgres://db/gallery")
+	t.Setenv("JWT_SECRET", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	t.Setenv("STORAGE_TYPE", "local")
+	t.Setenv("CORS_ALLOWED_ORIGINS", "")
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".env", []byte("DB_MAX_OPEN_CONNS=bogus\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Production || c.StorageType != "local" || len(c.AllowedOrigins) != 0 || c.DBMaxOpen != 10 || c.DBMaxIdle != 5 || c.DBMaxLifetime != 30*time.Minute || c.DBMaxIdleTime != 5*time.Minute {
+		t.Fatal("wrong production defaults")
+	}
+	t.Setenv("STORAGE_TYPE", "s3")
+	t.Setenv("STORAGE_S3_ENDPOINT", "https://store.example.org:8443/api")
+	t.Setenv("STORAGE_S3_ACCESS_KEY", "synthetic")
+	t.Setenv("STORAGE_S3_SECRET_KEY", "injected")
+	t.Setenv("CORS_ALLOWED_ORIGINS", "https://a.example.org, https://b.example.org:8443")
+	if c, err = Load(); err != nil || len(c.AllowedOrigins) != 2 || c.StorageS3SecretKey != "injected" {
+		t.Fatalf("valid production settings: %v", err)
+	}
+	for key, invalid := range map[string][]string{
+		"APP_ENV":              {"prodution"},
+		"PORT":                 {"0", "65536"},
+		"CORS_ALLOWED_ORIGINS": {"*", "https://*.example.org", "http://localhost:123", "https://x/path", "https://x?query", "null", "https://x:99999"},
+		"STORAGE_S3_ENDPOINT":  {"http://insecure.example.org", "https://user:injected@store.example.org", "https://store.example.org?token=injected", "https:///missing"},
+		"DB_MAX_OPEN_CONNS":    {"0", "-1", "x"}, "DB_MAX_IDLE_CONNS": {"-1", "11"},
+		"DB_CONN_MAX_LIFETIME": {"0s", "1"}, "DB_CONN_MAX_IDLE_TIME": {"-1m"},
+	} {
+		for _, value := range invalid {
+			t.Run(key, func(t *testing.T) {
+				t.Setenv(key, value)
+				if _, err := Load(); err == nil || strings.Contains(err.Error(), "injected") {
+					t.Error("accepted bad configuration or leaked secret")
+				}
+			})
+		}
+	}
+}
+
+func TestDevelopmentBindsLoopback(t *testing.T) {
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("DATABASE_URL", "test")
+	t.Setenv("JWT_SECRET", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	t.Setenv("LISTEN_HOST", "")
+	c, err := Load()
+	if err != nil || c.Production || c.ListenHost != "127.0.0.1" {
+		t.Fatalf("development defaults: %v", err)
 	}
 }

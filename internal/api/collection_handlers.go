@@ -2,7 +2,6 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -75,8 +74,7 @@ func (s *Server) handleCreateCollection(w http.ResponseWriter, r *http.Request) 
 		Title       string  `json:"title"`
 		Description *string `json:"description"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 	if req.Title == "" {
@@ -116,8 +114,7 @@ func (s *Server) handleUpdateCollection(w http.ResponseWriter, r *http.Request) 
 	collID := chi.URLParam(r, "id")
 
 	var req map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 
@@ -207,8 +204,7 @@ func (s *Server) handleSetCollectionPhotos(w http.ResponseWriter, r *http.Reques
 			SortOrder int    `json:"sort_order"`
 		} `json:"photos"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, jsonLimit) {
 		return
 	}
 

@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"log"
 	"net/http"
 	"strings"
@@ -24,8 +23,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, authJSONLimit) {
 		return
 	}
 
@@ -166,8 +164,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &req, authJSONLimit) {
 		return
 	}
 	if err := auth.ValidatePassword(req.NewPassword); err != nil {

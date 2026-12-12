@@ -76,7 +76,7 @@ func cleanupOne(ctx context.Context, db *sql.DB, store Storage) (bool, error) {
 				continue
 			}
 			if err := store.Delete(deleteCtx, key); err != nil {
-				log.Printf("storage deletion failed for photo %s: %v", id, err)
+				log.Printf("storage deletion failed for photo %s", id)
 				remaining = append(remaining, key)
 			}
 		}

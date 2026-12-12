@@ -33,7 +33,7 @@ func NewS3Storage(cfg *config.Config) (*S3Storage, error) {
 	}
 	awsCfg, err := awsconfig.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("failed to load S3 configuration")
 	}
 
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
@@ -43,6 +43,9 @@ func NewS3Storage(cfg *config.Config) (*S3Storage, error) {
 		}
 	})
 
+	if err := cfg.ValidateStorageEndpoint(aws.ToString(client.Options().BaseEndpoint)); err != nil {
+		return nil, err
+	}
 	return &S3Storage{
 		client: client,
 		bucket: cfg.StorageS3Bucket,

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/mail"
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
 	"time"
@@ -56,7 +58,7 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
-	database, err := db.Connect(cfg.DatabaseURL)
+	database, err := db.Connect(cfg)
 	if err != nil {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
@@ -98,11 +100,18 @@ func main() {
 		Processor: processor,
 	}
 
-	router := api.NewRouter(srv)
-
-	log.Printf("Server starting on :%s", cfg.Port)
-	if err := http.ListenAndServe(fmt.Sprintf(":%s", cfg.Port), router); err != nil {
-		log.Fatal(err)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	server := srv.HTTPServer()
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatalf("Cannot listen: %v", err)
+	}
+	log.Printf("Server listening on %s", listener.Addr())
+	if err := serve(ctx, server, listener, srv.BeginDrain); err != nil {
+		log.Printf("Server stopped: %v", err)
+		database.Close()
+		os.Exit(1)
 	}
 }
 
@@ -134,4 +143,25 @@ func adminPassword(database *sql.DB, email string, bootstrap bool) {
 		log.Fatal(err)
 	}
 	fmt.Println("Password reset successfully. All sessions have been invalidated.")
+}
+
+// Keep the database open while accepted requests finish. The signal context
+// controls the listener lifecycle only, not individual requests.
+func serve(ctx context.Context, server *http.Server, listener net.Listener, beginDrain func()) error {
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		beginDrain()
+		log.Print("Draining requests")
+		drain, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		if err := server.Shutdown(drain); err != nil {
+			server.Close()
+			return err
+		}
+		return nil
+	}
 }

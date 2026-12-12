@@ -117,10 +117,14 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 	}
 	defer scratch.Close()
 	controller := http.NewResponseController(w)
+	// Server write deadlines start when request headers have been read.
+	// Reserve time for the multipart body, then renew for each sequential job.
+	_ = controller.SetWriteDeadline(time.Now().Add(2*time.Minute + responseTimeout))
 	_ = controller.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	files, err := s.readUploads(r, scratch)
-	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
+		// Keep a deadline while net/http discards any unread body.
+		_ = controller.SetReadDeadline(time.Now().Add(responseTimeout))
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) || errors.Is(err, errUploadLimit) || errors.Is(err, multipart.ErrMessageTooLarge) {
 			Error(w, 413, fmt.Sprintf("maximum %d files, %d MiB each, %d MiB per request", s.Config.UploadMaxFiles, s.Config.UploadMaxFileMB, s.Config.UploadMaxRequestMB))
@@ -129,6 +133,7 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	_ = controller.SetReadDeadline(time.Time{})
 	type failedUpload struct {
 		Filename string `json:"filename"`
 		Error    string `json:"error"`
@@ -140,14 +145,16 @@ func (s *Server) handleUploadRollPhotos(w http.ResponseWriter, r *http.Request) 
 		if r.Context().Err() != nil {
 			return
 		}
+		_ = controller.SetWriteDeadline(time.Now().Add(3 * time.Minute))
 		processed, err := s.Processor.Process(file.data, file.name)
 		if err != nil {
 			failed = append(failed, failedUpload{file.name, err.Error()})
 			continue
 		}
+		_ = controller.SetWriteDeadline(time.Now().Add(2*time.Minute + responseTimeout))
 		photo, err := s.storePhoto(r.Context(), rollID, file.data, processed)
 		if err != nil {
-			log.Printf("photo upload failed for roll %s: %v", rollID, err)
+			log.Printf("photo upload failed for roll %s", rollID)
 			failed = append(failed, failedUpload{file.name, "failed to store photo"})
 			continue
 		}

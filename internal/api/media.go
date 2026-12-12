@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"io"
 	"log"
 	"net/http"
 	"path"
 	"regexp"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -80,7 +82,13 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, admin bool) 
 		http.NotFound(w, r)
 		return
 	}
-	body, err := s.Storage.Get(r.Context(), key)
+	// Bound a stalled storage read as well as a slow client. Progress extends
+	// both deadlines so the transfer may outlive the standard response limit.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	idle := time.AfterFunc(responseTimeout, cancel)
+	defer idle.Stop()
+	body, err := s.Storage.Get(ctx, key)
 	if err != nil {
 		log.Printf("media read failed for photo %s (%s)", id, name)
 		http.NotFound(w, r)
@@ -94,7 +102,8 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, admin bool) 
 	} else {
 		w.Header().Set("Content-Type", "image/webp")
 	}
-	if _, err := io.Copy(w, body); err != nil {
+	stream := &streamWriter{w, http.NewResponseController(w), idle}
+	if _, err := io.Copy(stream, body); err != nil {
 		log.Printf("media stream interrupted for photo %s (%s)", id, name)
 		panic(http.ErrAbortHandler)
 	}
@@ -113,4 +122,20 @@ func validPhotoKey(id, name, key string) bool {
 		return false
 	}
 	return isVariant(name) && key == prefix+name+".webp"
+}
+
+type streamWriter struct {
+	dst        io.Writer
+	controller *http.ResponseController
+	idle       *time.Timer
+}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(responseTimeout))
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.idle.Reset(responseTimeout)
+		_ = w.controller.SetWriteDeadline(time.Now().Add(responseTimeout))
+	}
+	return n, err
 }

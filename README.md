@@ -255,16 +255,18 @@ flowchart LR
 ### Development Setup
 
 ```bash
-# Start PostgreSQL
-docker run --rm -d --name gallery-db -p 5432:5432 \
+# Disposable development database, accessible only on loopback
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+docker run --rm -d --name gallery-db -p 127.0.0.1:5432:5432 \
   -e POSTGRES_USER=gallery \
-  -e POSTGRES_PASSWORD=gallery \
+  -e POSTGRES_PASSWORD \
   -e POSTGRES_DB=gallery \
   postgres:16-alpine
 
 # Backend
 cd backend
-export DATABASE_URL="postgres://gallery:gallery@localhost:5432/gallery?sslmode=disable"
+export APP_ENV=development
+export DATABASE_URL="postgres://gallery:${POSTGRES_PASSWORD}@127.0.0.1:5432/gallery?sslmode=disable"
 export JWT_SECRET="$(openssl rand -hex 32)"
 # Run once on a new database. The CLI applies migrations and prompts privately.
 go run ./cmd/server bootstrap-admin --email=your@email.com
@@ -286,9 +288,10 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 (cd backend && go test ./...)
 (cd frontend && npm run check && node tests/auth.test.mjs && node tests/media.test.mjs)
 
-# Use a disposable PostgreSQL database with schema creation and pgcrypto privileges.
-# The database integration tests skip when TEST_DATABASE_URL is unset.
-(cd backend && TEST_DATABASE_URL="postgres://gallery:gallery@localhost:5432/gallery?sslmode=disable" go test -race -count=1 ./internal/api)
+# From the project root, with the disposable development database above.
+# Tests need schema creation and pgcrypto privileges. Integration tests skip
+# when TEST_DATABASE_URL is unset.
+(cd backend && TEST_DATABASE_URL="postgres://gallery:${POSTGRES_PASSWORD}@127.0.0.1:5432/gallery?sslmode=disable" go test -race -count=1 ./...)
 ```
 
 ## API
@@ -297,7 +300,8 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/health` | Health check |
+| GET | `/api/health` | Process liveness |
+| GET | `/api/ready` | Database readiness and drain state |
 | GET | `/api/photos` | List visible photos (cursor pagination) |
 | GET | `/api/photos/:slug` | Get photo with resolved metadata |
 | GET | `/api/media/:id/:variant` | Read a published, visible WebP variant |
@@ -341,7 +345,9 @@ Visit `http://localhost:5173/admin/login` to sign in. Bootstrap refuses to add a
 
 ## Configuration
 
-All configuration via environment variables. See `backend/.env.example` for the full list.
+The server and CLI read process environment variables. Set **`APP_ENV=production` in the service environment** before startup. Production skips `.env` loading. Development is the default and accepts a local `.env` file. See [the development example](backend/.env.example).
+
+Inject `DATABASE_URL`, `JWT_SECRET` and any storage credentials through your runtime's secret management mechanism. Keep them out of command lines, logs and source control. Restart processes after changing injected secrets. Coordinate JWT key changes across the deployment because rotation invalidates existing tokens.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
@@ -350,13 +356,36 @@ All configuration via environment variables. See `backend/.env.example` for the 
 | `TRUSTED_PROXY_CIDRS` | No | Empty | Comma-separated direct proxy subnet CIDRs. Empty ignores all forwarded IPs. |
 | `STORAGE_TYPE` | No | `local` | `local` or `s3` |
 | `STORAGE_LOCAL_PATH` | No | `./data/photos` | Local storage path |
+| `LISTEN_HOST` | No | `127.0.0.1` in development, `0.0.0.0` in production | Bind IP. Restrict network access to the intended proxy or use loopback for a local proxy. |
 | `PORT` | No | `8080` | Backend port |
+| `CORS_ALLOWED_ORIGINS` | No | Empty in production | Comma-separated exact origins. Development defaults to localhost ports 5173 and 3000. |
+| `DB_MAX_OPEN_CONNS` | No | `10` | Maximum open PostgreSQL connections per process |
+| `DB_MAX_IDLE_CONNS` | No | `5` | Idle connections, between zero and the open limit |
+| `DB_CONN_MAX_LIFETIME` | No | `30m` | Maximum connection lifetime |
+| `DB_CONN_MAX_IDLE_TIME` | No | `5m` | Maximum idle duration |
+
+### Production and deployment readiness
+
+**Database.** Production requires a TCP connection with `sslmode=verify-full`. Connect to the hostname on the database certificate. Supply the trusted CA bundle through the connection parameter `sslrootcert=/etc/gallery/trusted-ca.pem` or the process variable `PGSSLROOTCERT`. Mount it read-only and keep it current. An example without embedded credentials is `postgres://db.example.org/gallery?sslmode=verify-full&sslrootcert=/etc/gallery/trusted-ca.pem`. Supply credentials securely at runtime. The server checks connectivity on startup with a ten-second timeout.
+
+Budget for the maximum number of simultaneous processes, including rolling deployments, multiplied by `DB_MAX_OPEN_CONNS`. Leave headroom for administration and other clients. Migrations borrow a connection from the pool and release it before serving. All instances must use the same writable PostgreSQL database, persistent media store and JWT key. Sessions, throttling and cleanup records are shared through PostgreSQL. Temporary upload files and processing slots are local to each process.
+
+**Routing.** Terminate HTTPS at a trusted proxy. Route `/api/*` to the backend on the same origin as the frontend. Set the frontend's server-side `API_URL` to a reachable backend address. Leave `CORS_ALLOWED_ORIGINS` empty for same-origin access. For credentialed cross-origin clients, specify exact HTTPS origins with optional ports, without paths or wildcards. The refresh cookie remains SameSite=Strict, so keep browser authentication on the same site.
+
+Set `TRUSTED_PROXY_CIDRS` only for immediate proxies that append the actual client address to `X-Forwarded-For`. The server uses only the final entry from a trusted peer. Otherwise it uses the socket address. Request logs use standard error and include method, route template, status, resolved client IP and duration. Restrict access to logs containing client addresses.
+
+**Limits and shutdown.** The server uses a 5-second header deadline, 32 KiB header limit, 30-second standard read and write deadlines and a 120-second keep-alive idle timeout. JSON bodies are limited to 1 MiB, or 8 KiB for authentication. Multipart requests have a two-minute read deadline and extended per-file write deadlines. Media streaming renews its deadline as data flows. Configure upstream timeouts for the longest expected interval without response bytes, including image processing.
+
+Use `GET /api/health` for process liveness. `GET /api/ready` checks the database with a two-second context and returns 503 during draining or when the check fails. Neither endpoint probes object storage. On SIGTERM or SIGINT the server marks itself draining, stops accepting new connections, and gives active requests up to 120 seconds before forced closure. Drain traffic upstream before termination and allow the process enough time to exit. Long transfers can be interrupted at the deadline.
+
+See [AWS deployment notes](docs/aws-deployment.md) for the target environment.
 
 ### Media and storage
 
-For EC2 Auto Scaling, use the same private bucket and database on all instances. Set `STORAGE_TYPE=s3`, `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION`. Enable S3 Block Public Access and grant the instance role GetObject, PutObject and DeleteObject on the gallery's `photos/*` objects. Leave static credentials and the custom endpoint unset on EC2. The AWS SDK uses its default credential chain when both optional S3 credential fields are empty.
+Keep all media private at the storage layer. Only the backend should expose authorized reads. Remove public bucket grants, static file aliases and legacy reverse-proxy rules exposing `/media/`. The application does not change bucket policies or filesystem permissions on existing directories.
 
-Remove any old public bucket grants, static file aliases and reverse-proxy rules exposing `/media/`. The server no longer uses `STORAGE_S3_PUBLIC`. Local storage is for single-instance development. Keep it outside any web root. Route `/api/*` to the Go server and deploy the updated admin UI together with it.
+- **Single instance.** Private local storage is supported in production. Use a durable, access-restricted `STORAGE_LOCAL_PATH` outside the web root.
+- **Multiple instances.** Use shared persistent storage. For S3-compatible storage, set `STORAGE_TYPE=s3`, `STORAGE_S3_BUCKET` and `STORAGE_S3_REGION`. An optional `STORAGE_S3_ENDPOINT` supports custom providers over HTTPS in production. Inject both `STORAGE_S3_ACCESS_KEY` and `STORAGE_S3_SECRET_KEY` when required or omit both to use the SDK default credential chain.
 
 Public media URLs use a photo ID and one of `thumb`, `medium` or `full`. Every read checks the current photo and roll. Public covers additionally require membership in the roll or collection. Admin previews use authenticated requests and temporary browser object URLs. Private responses carry `Cache-Control: private, no-store`. Only the authenticated `original` endpoint serves original files, including existing TIFFs, as attachments.
 
@@ -386,13 +415,11 @@ Uploads and deletions process small batches of due jobs synchronously. On an idl
 
 Check `SELECT count(*), min(retry_at) FROM storage_cleanup;` for outstanding work. Drain pending records before rolling back migration 008 or changing storage backends. Rollback drops the recovery records. Objects orphaned before the migration require separate inventory and review.
 
-### Authentication on EC2
+### Authentication
 
-Use the same persistent `JWT_SECRET` and RDS PostgreSQL writer on every instance. Startup rejects malformed, short or highly repetitive keys. Access and refresh signatures use separately derived keys. Keep instance clocks synchronized. Serve the application over HTTPS so the browser sends the Secure, HttpOnly, SameSite=Strict cookie.
+Use the same persistent `JWT_SECRET` and PostgreSQL writer on every instance. Startup rejects malformed, short or highly repetitive keys. Access and refresh signatures use separately derived keys. Keep instance clocks synchronized. Serve the application over HTTPS so the browser sends the Secure, HttpOnly, SameSite=Strict cookie.
 
 Migration `007_auth_state` runs on startup and adds `auth_sessions` and `auth_rate_limits`. Drain old app instances during cutover. The new token format requires signing in again, and old instances still expose the old authentication endpoints. The down migration drops both tables and discards sessions and counters.
-
-For an ALB connected directly to EC2, restrict inbound application traffic to the ALB security group. Set `TRUSTED_PROXY_CIDRS` to the actual ALB subnet CIDRs, for example `10.0.1.0/24,10.0.2.0/24`. Keep [ALB forwarding in append mode](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html). Only the last address appended by a trusted direct peer is used. Missing or invalid values fall back to the socket peer. Without this configuration, clients behind the ALB share its IP limits.
 
 Access tokens last 15 minutes. Each successful refresh replaces the single-use cookie for another seven days. PostgreSQL stores a hash of the current refresh ID. Concurrent redemption has one winner. Rejected duplicates leave the current session and cookie intact. Logout revokes the session. Password changes and resets invalidate all sessions through the user token version. Expiry takes effect immediately. Login and refresh requests occasionally delete bounded batches of expired rows.
 

@@ -30,8 +30,7 @@ func (s *Server) handleGetSiteSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateSiteSettings(w http.ResponseWriter, r *http.Request) {
 	var updates map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
-		Error(w, http.StatusBadRequest, "invalid request body")
+	if !readJSON(w, r, &updates, jsonLimit) {
 		return
 	}
 
