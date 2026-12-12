@@ -6,6 +6,7 @@
 .env
 .env.*
 !.env.example
+!.env.compose.example
 .aws/
 *.key
 *.pem
@@ -13,3 +14,6 @@
 *.sql.dump
 /coverage/
 /tmp/
+
+# Public CA exported from the local Compose proxy
+/gallery-local-ca.crt

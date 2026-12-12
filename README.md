@@ -3,6 +3,13 @@
 The Go API, database migrations, administrator CLI, and private media delivery
 for Film Gallery. The Next.js client lives in gallery-frontend.
 
+## Containers
+
+Build the backend independently with `docker build -t gallery-backend:local .`.
+The [container guide](docker/README.md) covers runtime settings, non-root storage,
+health checks, security scan results and the local HTTPS integration stack with
+the sibling frontend. The native workflow below remains available.
+
 ## Local development
 
 Requires Go 1.26.1 or later, a C compiler and CGO for image encoding, OpenSSL,

@@ -1,0 +1,98 @@
+# Local integration only. Run with --env-file .env.compose.
+name: gallery
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  postgres:
+    <<: *hardened
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
+    user: postgres
+    environment:
+      POSTGRES_DB: gallery
+      POSTGRES_PASSWORD: ${GALLERY_POSTGRES_PASSWORD:?Set the local PostgreSQL admin password}
+      GALLERY_DB_PASSWORD: ${GALLERY_DB_PASSWORD:?Set a URL-safe local database password}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/gallery.sql:ro
+    tmpfs:
+      - /var/run/postgresql:uid=70,gid=70,mode=0770
+      - /tmp:mode=1777,size=64m
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gallery", "-d", "gallery"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    stop_grace_period: 60s
+
+  backend:
+    <<: *hardened
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Only the isolated Compose database uses plaintext PostgreSQL.
+      APP_ENV: development
+      CORS_ALLOWED_ORIGINS: ""
+      DATABASE_URL: postgres://gallery:${GALLERY_DB_PASSWORD:?Set a URL-safe local database password}@postgres:5432/gallery?sslmode=disable
+      JWT_SECRET: ${GALLERY_JWT_SECRET:?Set a persistent random 32-byte hex key}
+      STORAGE_TYPE: local
+      STORAGE_S3_DIRECT_UPLOADS: "false"
+    volumes:
+      - gallery_photos:/data/photos
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=128m
+    networks: [database, web]
+    stop_grace_period: 150s
+
+  frontend:
+    <<: *hardened
+    build: ../gallery-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      API_URL: http://backend:8080
+      SITE_URL: https://localhost:${GALLERY_HTTPS_PORT:-8443}
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+    networks: [web]
+    stop_grace_period: 60s
+
+  proxy:
+    <<: *hardened
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    user: "1000:1000"
+    depends_on:
+      frontend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GALLERY_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    tmpfs:
+      - /config:uid=1000,gid=1000,mode=0700
+    networks: [web]
+    healthcheck:
+      test: ["CMD-SHELL", "SSL_CERT_FILE=/data/caddy/pki/authorities/local/root.crt wget -q -T 4 -O /dev/null https://localhost:8443/robots.txt"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    stop_grace_period: 150s
+
+networks:
+  database:
+    internal: true
+  web:
+
+volumes:
+  postgres_data:
+  gallery_photos:
+  caddy_data:

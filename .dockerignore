@@ -1,0 +1,8 @@
+# Only the Go build inputs and runtime migrations enter the context.
+**
+!go.mod
+!go.sum
+!cmd/**/*.go
+!internal/**/*.go
+!migrations/*.sql
+**/*_test.go
