@@ -1,0 +1,15 @@
+/server
+/data/
+.DS_Store
+
+# Local secrets and test output
+.env
+.env.*
+!.env.example
+.aws/
+*.key
+*.pem
+*.log
+*.sql.dump
+/coverage/
+/tmp/
