@@ -40,7 +40,7 @@ jobs:
         run: docker build -t gallery-backend:${{ github.sha }} .
 
       - name: Scan Docker image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: gallery-backend:${{ github.sha }}
           severity: HIGH,CRITICAL
